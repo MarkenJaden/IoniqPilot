@@ -4,7 +4,8 @@ import math
 from opendbc.car.gm.cancel_remap import aol_enabled, enabled as cancel_remap_enabled, supported as cancel_remap_supported
 
 from opendbc.car.structs import CarParams
-from opendbc.car.gm.values import CAR, GMFlags, control_flags, camera_acc_pedal_profile, is_volt_ascm_longitudinal, is_volt_flashed_profile
+from opendbc.car.gm.values import (CAR, GMFlags, VOLT_ASCM_CAMERA_BRAKE_BASE, control_flags, camera_acc_pedal_profile,
+                                  is_volt_ascm_longitudinal, is_volt_flashed_profile)
 from opendbc.car.gm.aol import GM_AOL_ALTERNATIVE_EXPERIENCE, GM_AOL_WORDS, qualified_gm
 from openpilot.starpilot.aol.policy import AolVehiclePolicy
 from openpilot.starpilot.aol.intent import AOL_TOGGLE, PAUSE_LATERAL, AolCardIntent
@@ -20,7 +21,7 @@ def policy_for(cp) -> AolVehiclePolicy:
 
 
 def native_profile_supported(model: int, param: int) -> bool:
-  return model == int(CarParams.SafetyModel.gm) and param in GM_AOL_WORDS
+  return model == int(CarParams.SafetyModel.gm) and VOLT_ASCM_CAMERA_BRAKE_BASE.get(param, param) in GM_AOL_WORDS
 
 
 def native_accepts_cp(cp, model: int, param: int) -> bool:
@@ -48,19 +49,20 @@ def sdgm_alpha_lateral_owner(cp) -> bool:
   return bool(qualified_gm(cp) and aol_enabled(cp) and is_volt_sdgm_accepted_envelope(cp))
 
 
-def steering_raw_projection_owner(cp) -> bool:
-  """Qualified non-pedal Volt owners consume their exact raw steering receipt."""
+def steering_raw_projection_owner(cp, *, monitored=None) -> bool:
+  """Qualified Volt steering monitors consume their exact raw steering receipt."""
   from opendbc.car.gm.steering_authority import monitored_profile
-  return bool(qualified_gm(cp) and monitored_profile(cp))
+  return bool((monitored_profile(cp) if monitored is None else monitored) and qualified_gm(cp))
 
 
 
-def steering_source_gap_intent_only(owner, cs, companion, now_ns: int) -> bool:
+def steering_source_gap_intent_only(owner, cs, companion, now_ns: int, *, raw_projection=None) -> bool:
   """Recognize lost Card publication; never supply a current steering receipt."""
   from openpilot.starpilot.aol.runtime import INTENT_MAX_AGE_NS
   service = 'starpilotCarState'
   sdgm = sdgm_alpha_lateral_owner(owner.CP)
-  if (not (is_volt_ascm_longitudinal(owner.CP) or sdgm) or not steering_raw_projection_owner(owner.CP) or
+  if (not (is_volt_ascm_longitudinal(owner.CP) or sdgm) or owner.CP.flags & GMFlags.PEDAL_LONG or
+      not (steering_raw_projection_owner(owner.CP) if raw_projection is None else raw_projection) or
       getattr(owner, 'steering_authority_unavailable', False) or
       getattr(owner, 'car_state_samples', ())):
     return False

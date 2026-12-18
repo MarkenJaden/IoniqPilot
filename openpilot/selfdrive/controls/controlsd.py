@@ -16,9 +16,15 @@ from openpilot.selfdrive.controls.lib.cycle_timing import ControlCycleTiming, PU
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.honda.values import CAR as HONDA_CAR, accord_angle_steer_ratio
+from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR
+from opendbc.car.toyota import radar_filter
+from opendbc.car.toyota.values import CAR as TOYOTA_CAR, ToyotaFlags
+from opendbc.car.subaru.values import CAR as SUBARU_CAR, FROGGER_ANGLE_SIBLINGS
+from opendbc.car.tesla.values import TeslaSafetyFlags
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
-from openpilot.selfdrive.controls.lib.highway_correction_gain import HighwayCorrectionGain, predicted_lateral_accels, read_gain
+from openpilot.selfdrive.controls.lib.highway_correction_gain import HighwayCorrectionGain, read_gain
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
@@ -52,6 +58,7 @@ from openpilot.starpilot.lateral.lane_centering import (
   LaneCenteringRequest,
   LaneCenteringResult,
 )
+from openpilot.starpilot.car.toyota.prius_path import reconcile_prius_path
 from openpilot.starpilot.lateral.lane_feedback import feedback_message
 from openpilot.starpilot.lateral.lane_clearance import current_delay, interface_dimensions
 from openpilot.starpilot.lateral.lane_change_preferences import LiveLaneChangePolicy
@@ -61,7 +68,7 @@ from openpilot.starpilot.lateral.lane_runtime import LaneCenteringHost, runtime_
 from openpilot.starpilot.lateral.live_preferences import LiveSteeringPreferences
 from openpilot.starpilot.lateral.torque_runtime import TorqueHost, runtime_enabled as torque_runtime_enabled
 from openpilot.starpilot.feature_capabilities import lateral_supported
-from openpilot.starpilot.lateral.controller_selection import learning_allowed, read_selection
+from openpilot.starpilot.lateral.controller_selection import ControllerMode, learning_allowed, read_selection
 from openpilot.starpilot.lateral.gain_runtime import create_gain_owner
 from openpilot.starpilot.flm.global_runtime import GlobalRuntime
 from openpilot.starpilot.flm.evidence_hooks import control_message
@@ -96,6 +103,31 @@ def _update_subaru_line_visibility(prev_vis: bool | None, timer: float, prob: fl
   return False, 0.0
 
 
+TESLA_PEDAL_HANDOFF_NS = 30_000_000
+
+
+def tesla_pedal_long_active(pedal_commands: bool, enabled: bool, long_active: bool, gas_pressed: bool, brake_pressed: bool,
+                            selfdrive_enabled: bool, events, was_active: bool = False) -> bool:
+  """Only a gas override may carry a longitudinal request under the pedal."""
+  if not (pedal_commands and enabled and not long_active and (gas_pressed or was_active) and not brake_pressed and
+          selfdrive_enabled):
+    return False
+  overrides = []
+  for event in events:
+    if event.userDisable or event.softDisable or event.immediateDisable:
+      return False
+    if event.overrideLongitudinal:
+      overrides.append(event.name)
+  return bool(overrides) and all(name == 'gasPressedOverride' for name in overrides)
+
+
+def tesla_pedal_sources_current(sm, now_ns: int) -> bool:
+  limits = (('carState', TESLA_PEDAL_HANDOFF_NS), ('selfdriveState', 150_000_000),
+            ('longitudinalPlan', 150_000_000), ('onroadEvents', 1_500_000_000))
+  return all(sm.seen[name] and sm.valid[name] and sm.alive[name] and
+             0 < sm.logMonoTime[name] <= now_ns <= sm.logMonoTime[name] + age for name, age in limits)
+
+
 class Controls:
   def __init__(self, *, predict_lane_clearance: bool = False) -> None:
     if type(predict_lane_clearance) is not bool:
@@ -110,7 +142,9 @@ class Controls:
     from openpilot.starpilot.car.volkswagen.model_smoothing import ControlSmoothing
     self.volkswagen_smoothing = ControlSmoothing(self.CP)
     from openpilot.starpilot.car.hyundai.model_smoothing import seconds as kona_smoothing
+    from openpilot.starpilot.car.gm.model_smoothing import seconds as bolt_smoothing
     self.kona_smoothing = kona_smoothing(self.CP)
+    self.bolt_smoothing = bolt_smoothing(self.CP)
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
     self.hyundai_lateral_fault = LateralFaultLatch(self.CP.carFingerprint)
@@ -120,6 +154,12 @@ class Controls:
     self.aol_replay = feature_enabled(self.params, self.CP, 'aol', os.environ)
     self.aol_transition_diagnostic = TransitionDiagnostic() if self.aol_replay and self.CP.brand == 'gm' else None
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
+    # Model 3, Y and X keep the longitudinal request going under the accelerator (see state_control). Pre-AP has its
+    # own panda mode, and HW1 uses the Tesla mode's HW1 hooks, which still block it, so both are left out.
+    self.tesla_pedal_commands = bool(self.CP.brand == 'tesla' and self.CP.openpilotLongitudinalControl and
+                                     any(c.safetyModel == car.CarParams.SafetyModel.tesla and
+                                         not c.safetyParam & TeslaSafetyFlags.HW1 for c in self.CP.safetyConfigs))
+    self.tesla_pedal_last_gas_ns = 0
     self.longitudinal_inputs = LongitudinalInputs(self.CP, self.params, lambda: self.sm)
     from opendbc.car.hyundai.software_cruise import selected as software_cruise_selected
     self.hyundai_software_cruise = software_cruise_selected(self.CP)
@@ -169,17 +209,24 @@ class Controls:
     self._prev_cruise_available = False
     self._prev_aol_enabled: bool | None = None
     self._prev_lkas_button_pressed = False
-    if self.CP.carFingerprint == "SUBARU_LEGACY_2025":
+    if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:
       self._refresh_subaru_aol_setting(0, force=True)
-    self.lane_centering_controller = (
-      LaneCenteringController(body=interface_dimensions(self.CI, self.CP), body_required=True) if predict_lane_clearance else LaneCenteringController()
+    camry_highway_damping = (self.CP.carFingerprint == TOYOTA_CAR.TOYOTA_CAMRY and bool(self.CP.flags & ToyotaFlags.HYBRID) and
+                             self.CP.openpilotLongitudinalControl and radar_filter.configured(self.CP) and
+                             self.lateral_controller_selection.mode == ControllerMode.STARPILOT)
+    self.lane_centering_controller = LaneCenteringController(
+      body=interface_dimensions(self.CI, self.CP) if predict_lane_clearance else None,
+      body_required=predict_lane_clearance,
+      damp_centered_highway=camry_highway_damping,
     )
     self.highway_correction_gain = HighwayCorrectionGain()
     self.highway_smoothing_supported = lateral_supported(self.CP)
     self.live_steering_preferences = (
-      LiveSteeringPreferences(self.params) if self.highway_smoothing_supported and os.getenv("REPLAY") != "1" else None)
+      LiveSteeringPreferences(self.params, self.CP) if self.highway_smoothing_supported and os.getenv("REPLAY") != "1" else None)
     preferences = self.live_steering_preferences
-    self.highway_gain = (preferences.current.highway_gain if preferences is not None else read_gain(self.params)) if self.highway_smoothing_supported else 1.0
+    self.highway_gain = 1.0
+    if self.highway_smoothing_supported:
+      self.highway_gain = preferences.current.highway_gain if preferences is not None else read_gain(self.params, self.CP)
     self.lateral_pause = LateralPause(read_lateral_pause(self.params), self.params)
     self.lane_change_preferences = LiveLaneChangePolicy(
       self.params, now_ns=0 if os.getenv('REPLAY') == '1' else time.monotonic_ns(),
@@ -199,6 +246,10 @@ class Controls:
     self.lane_centering_inactive_reason = 'inactive'
 
     self.pose_calibrator = PoseCalibrator()
+    self.crosstrek_grade = None
+    if self.CP.carFingerprint == SUBARU_CAR.SUBARU_CROSSTREK_2018 and self.CP.openpilotLongitudinalControl:
+      from openpilot.starpilot.car.subaru.crosstrek_grade import CrosstrekGrade
+      self.crosstrek_grade = CrosstrekGrade(DT_CTRL)
     self.calibrated_pose: Pose | None = None
 
     from openpilot.starpilot.longitudinal.developer_tuning import read_tuning
@@ -323,6 +374,15 @@ class Controls:
     for name in ('automatic_flm_stages', 'automatic_flm_centre', 'automatic_flm_observation', 'automatic_flm_adapter'):
       self.LaC.__dict__.pop(name, None)
 
+  def _crosstrek_longitudinal_output(self, accel, CS, plan, active, now_ns):
+    if (grade := self.crosstrek_grade) is None:
+      return accel
+    limits = (self.LoC.pid.neg_limit, self.LoC.pid.pos_limit)
+    return grade.apply(
+      accel, limits, CS, plan, self.sm, self.calibrated_pose, self.pose_calibrator.calib_valid, now_ns,
+      active=active and self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.pid,
+    )
+
   def state_control(self, *, lane_centering: LaneCenteringRequest | None = None):
     cycle_timing = getattr(self, 'control_cycle_timing', None)
     if cycle_timing is not None:
@@ -357,6 +417,9 @@ class Controls:
     torque_extension = getattr(self.LaC, 'starpilot_extension', None)
     if torque_extension is not None:
       sr = torque_extension.vehicle_model_ratio(sr, CS.vEgo)
+    if self.CP.carFingerprint == HONDA_CAR.HONDA_ACCORD and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
+      # angle-loop EPS: the variable-ratio rack map at the measured angle replaces the learner
+      sr = accord_angle_steer_ratio(CS.steeringAngleDeg - lp.angleOffsetDeg)
     self.VM.update_params(x, sr)
 
     steer_angle_without_offset = math.radians(CS.steeringAngleDeg - lp.angleOffsetDeg)
@@ -428,7 +491,7 @@ class Controls:
         and not any(e.overrideLongitudinal for e in self.sm['onroadEvents'])
       )
 
-      if diagnostic_entry is not None:
+      if diagnostic_entry is not None and diagnostic_observer is not None:
         diagnostic_gate = diagnostic_observer.capture(self.sm, now_ns)
         diagnostic_native = native
         diagnostic_initial_lateral = bool(CC.latActive)
@@ -490,29 +553,30 @@ class Controls:
 
     CC.latActive = bool(CC.latActive and pause_allowed)
 
-    if self.torque_host is not None:
+    torque_host = self.torque_host
+    if torque_host is not None:
       # The optional source must not keep an active torque request through lost car state.
       CC.latActive = bool(CC.latActive and CS.canValid and not CS.canTimeout)
       now_ns = int(self.sm.logMonoTime['carState']) if os.getenv('REPLAY') == '1' else time.monotonic_ns()
-      tune = self.torque_host.sample(self.sm, now_ns=now_ns, lat_active=bool(CC.latActive))
+      tune = torque_host.sample(self.sm, now_ns=now_ns, lat_active=bool(CC.latActive))
       from openpilot.starpilot.flm.native_baseline import apply_native_refinement
       from openpilot.starpilot.lateral.torque_tuning import TorqueSource
 
       native_applied = bool(
         self.torque_learning_allowed
         and tune.source == TorqueSource.LEARNED
-        and self.torque_host.settings.user_factor is None
-        and self.torque_host.settings.user_friction is None
-        and apply_native_refinement(self.LaC, self.CP, self.sm, now_ns=now_ns, host=True, apply=lambda: self.torque_host.apply(self.LaC, tune))
+        and torque_host.settings.user_factor is None
+        and torque_host.settings.user_friction is None
+        and apply_native_refinement(self.LaC, self.CP, self.sm, now_ns=now_ns, host=True, apply=lambda: torque_host.apply(self.LaC, tune))
       )
       if not native_applied:
-        self.torque_host.apply(self.LaC, tune)
+        torque_host.apply(self.LaC, tune)
       if not CC.latActive:
         self.LaC.pid.reset()
 
     if cycle_timing is not None:
       cycle_timing.mark()
-    legacy_2025 = self.CP.carFingerprint == "SUBARU_LEGACY_2025"
+    legacy_2025 = self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}
     if legacy_2025:
       mode_now_ns = int(self.sm.logMonoTime['carState']) if os.getenv('REPLAY') == '1' else time.monotonic_ns()
       self._refresh_subaru_aol_setting(mode_now_ns)
@@ -556,7 +620,20 @@ class Controls:
                                 current(self.sm, "longitudinalPlan", now_ns) and
                                 math.isfinite(long_plan.aTarget) and
                                 not any(e.overrideLongitudinal for e in self.sm["onroadEvents"]))
-    if not (CC.longActive or software_cruise_active):
+    tesla_pedal_long = False
+    if getattr(self, 'tesla_pedal_commands', False):
+      pedal_now = int(self.sm.logMonoTime['carState']) if os.getenv('REPLAY') == '1' else time.monotonic_ns()
+      last_gas = self.tesla_pedal_last_gas_ns
+      tesla_pedal_long = bool(tesla_pedal_sources_current(self.sm, pedal_now) and CS.canValid and not CS.canTimeout and
+        CS.cruiseState.enabled and not CS.accFaulted and CS.gearShifter == car.CarState.GearShifter.drive and
+        math.isfinite(long_plan.aTarget) and tesla_pedal_long_active(
+          True, CC.enabled, CC.longActive, CS.gasPressed, CS.brakePressed, self.sm['selfdriveState'].enabled,
+          self.sm['onroadEvents'], was_active=0 < last_gas <= pedal_now <= last_gas + TESLA_PEDAL_HANDOFF_NS))
+      if not tesla_pedal_long:
+        self.tesla_pedal_last_gas_ns = 0
+      elif CS.gasPressed:
+        self.tesla_pedal_last_gas_ns = int(self.sm.logMonoTime['carState'])
+    if not (CC.longActive or software_cruise_active or tesla_pedal_long):
       self.LoC.reset()
 
     # accel PID loop
@@ -568,8 +645,13 @@ class Controls:
 
     pid_accel_limits = preap_pedal_limits(self.CP, CS.vEgo, getattr(self.sm['selfdriveState'].personality, 'raw', 1), pid_accel_limits)
     longitudinal_output = self.LoC.update(
-      CC.longActive or software_cruise_active, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits, context=longitudinal_context
+      CC.longActive or software_cruise_active or tesla_pedal_long, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
+      context=longitudinal_context, freeze_integrator=tesla_pedal_long
     )
+    if getattr(self, 'crosstrek_grade', None) is not None:
+      longitudinal_output = self._crosstrek_longitudinal_output(
+        longitudinal_output, CS, long_plan, CC.longActive, pause_now_ns,
+      )
     actuators.accel = final_output(longitudinal_output)
     if self.longitudinal_inputs.publish_state or publish_takeoff_state:
       # Publish the selected launch state to the vehicle controller in this same frame.
@@ -583,6 +665,11 @@ class Controls:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+      if (CC.latActive and self.CP.carFingerprint == TOYOTA_CAR.TOYOTA_PRIUS_TSS2 and
+          self.lateral_controller_selection.mode == ControllerMode.STARPILOT and self.sm.all_checks(['modelV2']) and
+          CS.canValid and not (CS.canTimeout or CS.steeringPressed or CS.steeringDisengage or CS.steerFaultTemporary or
+                               CS.steerFaultPermanent or CS.leftBlinker or CS.rightBlinker or CS.brakePressed)):
+        new_desired_curvature = reconcile_prius_path(model_v2, new_desired_curvature, CS.vEgo)
     assist = self.turn_assist_enabled()
     lane_policy_now_ns = int(self.sm.logMonoTime['carState']) if os.getenv('REPLAY') == '1' else time.monotonic_ns()
     self.refresh_lane_change_policy(CS, model_v2, lane_policy_now_ns)
@@ -625,7 +712,7 @@ class Controls:
     elif getattr(self, 'model_turn_assist', None) is not None:
       self.model_turn_assist.reset()
       self.model_turn_assist.twitch_guard_armed = update_twitch_guard(False, CS.vEgo, CS.standstill)
-    if not assist_ready and self.CP.carFingerprint == "SUBARU_LEGACY_2025":
+    if not assist_ready and self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:
       subaru_gear_ok = CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low, car.CarState.GearShifter.manumatic)
       if self.sm.all_checks(['modelV2']) and not CS.steerFaultTemporary and not CS.steerFaultPermanent and subaru_gear_ok:
         self.subaru_twitch_guard_armed = update_twitch_guard(self.subaru_twitch_guard_armed, CS.vEgo, CS.standstill)
@@ -633,15 +720,26 @@ class Controls:
           new_desired_curvature = limit_curvature_to_plan(model_v2, new_desired_curvature, CS.vEgo, min_reach=4.0)
       else:
         self.subaru_twitch_guard_armed = update_twitch_guard(False, CS.vEgo, CS.standstill)
+    kona_tau = getattr(self, "kona_smoothing", 0.)
+    from openpilot.starpilot.car.subaru.smoothing import seconds as subaru_smooth_seconds, control_maximum
+
+    lat_delay = (self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS + subaru_smooth_seconds(CS.vEgo, control_maximum(self)) +
+                 kona_tau + getattr(self, "bolt_smoothing", 0.))
+    if getattr(self, "volkswagen_smoothing", None) is not None:
+      lat_delay += self.volkswagen_smoothing.seconds(int(self.sm.logMonoTime["modelV2"]), time.monotonic_ns())
+      if isinstance(self.LaC, LatControlTorque) and self.LaC.chronos_response is not None:
+        self.LaC.chronos_active = (self.volkswagen_smoothing.chronos_active and not model_v2.big and
+                                           self.sm.all_checks(['modelV2']))
+
     if self.highway_smoothing_supported:
       preferences = getattr(self, "live_steering_preferences", None)
       if preferences is not None:
         self.highway_gain = preferences.current.highway_gain
       elif self.sm.frame % 100 == 0:
-        self.highway_gain = read_gain(self.params)
+        self.highway_gain = read_gain(self.params, self.CP)
       predicted = None
       if self.sm.all_checks(['modelV2']):
-        predicted = predicted_lateral_accels(model_v2.position.t, model_v2.velocity.x, model_v2.orientationRate.z)
+        predicted = self.highway_correction_gain.predict(model_v2)
       # before lane centering so its guard measures only its own correction against the smoothed base
       new_desired_curvature = self.highway_correction_gain.update(
         new_desired_curvature,
@@ -656,12 +754,13 @@ class Controls:
           or self.sm.valid['lateralManeuverPlan']
         ),
         predicted=predicted,
+        steering_limited=self.steer_limited_by_safety,
+        actuator_delay_s=lat_delay,
       )
     lane_base_curvature = new_desired_curvature
     self.lane_centering_applied = 0.0
     self.lane_centering_inactive_reason = 'inactive'
     self.last_lane_centering_result = None
-    kona_tau = getattr(self, "kona_smoothing", 0.)
     lane_delay = None
     if lane_centering is None and self.lane_centering_host is not None:
       now_ns = int(self.sm.logMonoTime['carState']) if os.getenv('REPLAY') == '1' else time.monotonic_ns()
@@ -715,20 +814,17 @@ class Controls:
       turn_assist=assist, intersection_turn=intersection_turn,
     )
     new_desired_curvature = limit_rate(CS.vEgo, previous_curvature, new_desired_curvature, factor)
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, previous_curvature, new_desired_curvature, lp.roll)
+    accel_limit = 4.0 if self.CP.carFingerprint == HYUNDAI_CAR.HYUNDAI_I30_2026 else None
+    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, previous_curvature, new_desired_curvature, lp.roll,
+                                                               absolute_lat_accel_limit=accel_limit)
     if self.last_lane_centering_result is not None and self.last_lane_centering_result.correction != 0.0:
-      baseline_curvature, _ = clip_curvature(CS.vEgo, previous_curvature, limit_rate(CS.vEgo, previous_curvature, lane_base_curvature, factor), lp.roll)
+      baseline_curvature, _ = clip_curvature(CS.vEgo, previous_curvature, limit_rate(CS.vEgo, previous_curvature, lane_base_curvature, factor),
+                                            lp.roll, absolute_lat_accel_limit=accel_limit)
       guarded = self.lane_centering_controller.guard_applied(model_v2, baseline_curvature, self.desired_curvature, self.curvature, CS.vEgo, lane_delay)
       if guarded != self.desired_curvature:
         self.desired_curvature = guarded
         curvature_limited = True
       self.lane_centering_applied = self.desired_curvature - baseline_curvature
-    from openpilot.starpilot.car.subaru.smoothing import seconds as subaru_smooth_seconds, control_maximum
-
-    lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS + subaru_smooth_seconds(CS.vEgo, control_maximum(self)) + kona_tau
-    if getattr(self, "volkswagen_smoothing", None) is not None:
-      lat_delay += self.volkswagen_smoothing.seconds(int(self.sm.logMonoTime["modelV2"]), time.monotonic_ns())
-
     actuators.curvature = self.desired_curvature
     if cycle_timing is not None:
       cycle_timing.mark()
@@ -895,7 +991,7 @@ class Controls:
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
-    if self.CP.carFingerprint == "SUBARU_LEGACY_2025":
+    if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:
       lines_allowed = bool(
         CS.cruiseState.available and (
           (self.aol_enabled_setting and not self.lateral_off) or

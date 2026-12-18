@@ -65,8 +65,12 @@ class StatusReport:
              'verifying_recorded_drive': 'verifying'}.get(value['reason'], 'checking')
     progress = value.get('analysis_progress', {'phase': phase,
       'completed': counts.get('original_segments_reviewed'), 'total': counts.get('original_segments_available')})
+    # Later checking callbacks may omit progress, but belong to the same active recording.
+    if phase == 'checking' and 'analysis_progress' not in value:
+      prior_progress = self.current.get('analysis_progress', {})
+      progress.update({key: prior_progress[key] for key in ('recording_position', 'recording_total') if key in prior_progress})
     self.set({**(previous or value), 'status': 'fitting', 'reason': value['reason'], 'retained_analysis': bool(previous),
-              'analysis_progress': progress}, diagnostic_value=value)
+              'analysis_progress': progress}, diagnostic_value={**value, 'status': 'fitting'})
 
   def restore(self, cache):
     """Recover historical display data, never a current tune or permission."""
@@ -134,6 +138,9 @@ class StatusReport:
       if not (type(completed) is int and type(total) is int and 0 <= completed <= total <= 180 and total > 0):
         completed = total = None
       details['Parked analysis progress'] = [progress['phase'], completed, total]
+      position, recordings = progress.get('recording_position'), progress.get('recording_total')
+      if type(position) is int and type(recordings) is int and 0 <= position <= recordings <= 8 and recordings > 0:
+        details['Parked recording queue'] = [position, recordings]
     if value.get('vehicle_identity') == 'unavailable':
       details['Recorded vehicle identity'] = 'unavailable'
     if self.diagnostics is not None and self.diagnostics.error:
@@ -530,6 +537,7 @@ def _run():
           report.analyzing({'status': 'fitting', 'reason': 'loading_parked_analysis'})
           report.publish()
           from openpilot.starpilot.flm.offroad_worker import OffroadWorker
+          from openpilot.starpilot.flm.segment_review import run_pending
 
           worker = OffroadWorker(
             params,
@@ -555,6 +563,11 @@ def _run():
         interrupted = None
         hardwared = _hardwared_process(sm, time.monotonic())
         hardwared_pid = hardwared.pid if hardwared is not None and hardwared.running and hardwared.pid > 0 else None
+        try:
+          run_pending(worker)
+        except (OSError, ValueError, RuntimeError):
+          cloudlog.exception('Could not complete manual FLM segment review')
+        interrupted = None
         if run_parked_analysis(worker, report, permission_loss=last_blocker):
           next_analysis = time.monotonic()
       report.publish()
@@ -587,7 +600,12 @@ def _clean_image():
   # Release both the manager's inherited heap and every parked allocation.
   # Reuse its launcher to retain crash/logging setup and the tracked PID.
   code = "from openpilot.system.manager.process import launcher; launcher('openpilot.starpilot.flm.offroad_daemon', 'steerlearnerd')"
-  os.execv(sys.executable, [sys.executable, '-c', code, _CLEAN_IMAGE])
+  # Queued msgq wakeups can target the same PID until the new image opens its first socket.
+  previous = signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+  try:
+    os.execv(sys.executable, [sys.executable, '-c', code, _CLEAN_IMAGE])
+  finally:
+    signal.signal(signal.SIGUSR2, previous)
 
 
 def main():

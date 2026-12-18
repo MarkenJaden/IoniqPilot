@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
-from tinygrad import Context, Device
+from tinygrad import Context, Device, Tensor
 
 from openpilot.cereal import log
 from openpilot.starpilot.models.runner import (ARTIFACT_ABI, COMPILER_REVISION, CatalogModelState,
@@ -41,6 +41,29 @@ def artifact_fixture():
 
 
 class TestCatalogRunner(unittest.TestCase):
+  def test_mapped_camera_transforms_wait_before_host_writes(self):
+    runner = CatalogModelState.__new__(CatalogModelState)
+    runner._mapped_camera_transforms = True
+    runner.warp_device = "QCOM"
+    runner._blob_cache = {("img", 1): Mock(spec=Tensor), ("big_img", 2): Mock(spec=Tensor)}
+    runner.npy = {key: np.zeros((3, 3), dtype=np.float32) for key in ("tfm", "big_tfm")}
+    runner.warp_input_keys = ("tfm", "big_tfm")
+    runner.input_queues = runner.npy
+    runner.warp_enqueue = Mock()
+    road, wide = np.eye(3, dtype=np.float32), np.eye(3, dtype=np.float32) * 2
+
+    def verify_wait():
+      for matrix in runner.npy.values():
+        np.testing.assert_array_equal(matrix, np.zeros_like(matrix))
+
+    synchronize = Mock(side_effect=verify_wait)
+    with patch("openpilot.starpilot.models.runner.Device", {"QCOM": Mock(synchronize=synchronize)}):
+      runner.warp_frames((1, 2), road, wide)
+    synchronize.assert_called_once_with()
+    np.testing.assert_array_equal(runner.npy["tfm"], road)
+    np.testing.assert_array_equal(runner.npy["big_tfm"], wide)
+    runner.warp_enqueue.assert_called_once()
+
   def test_warmup_uses_declared_device_without_autoselection(self):
     runner = CatalogModelState.__new__(CatalogModelState)
     runner.frame_buf_size = 256
@@ -237,6 +260,21 @@ class TestCatalogRunner(unittest.TestCase):
       artifact["run_policy"].return_value = (Mock(numpy=lambda: np.array([np.nan])),)
       with self.assertRaisesRegex(ValueError, "not finite"):
         runner.run(frames, transforms, inputs)
+
+  def test_behavior_cond_defaults_to_comma_value_and_survives_reset(self):
+    artifact = artifact_fixture()
+    artifact["metadata"]["model"]["input_shapes"]["behavior_cond"] = (1, 1)
+    with Context(DEV="CPU:LLVM"), patch("openpilot.starpilot.models.runner.load_oob", return_value=artifact):
+      runner = CatalogModelState(8, 8, Path("verified.pkl"), "v15", False)
+      np.testing.assert_array_equal(runner.npy["behavior_cond"], [[1.0]])
+      frames = {name: np.zeros(runner.frame_buf_size, dtype=np.uint8) for name in runner.vision_input_names}
+      transforms = dict.fromkeys(runner.vision_input_names, np.eye(3, dtype=np.float32))
+      runner.run(frames, transforms, {"desire_pulse": np.zeros(8, dtype=np.float32)})
+      np.testing.assert_array_equal(runner.npy["behavior_cond"], [[1.0]])
+      runner.warmup()
+      np.testing.assert_array_equal(runner.npy["behavior_cond"], [[1.0]])
+      runner.run(frames, transforms, {"desire_pulse": np.zeros(8, dtype=np.float32), "behavior_cond": np.array([0.5])})
+      np.testing.assert_array_equal(runner.npy["behavior_cond"], [[0.5]])
 
   def test_verified_load_rejects_changed_bytes_before_deserialization(self):
     from openpilot.starpilot.models.receipt import artifact_digest, artifact_identity

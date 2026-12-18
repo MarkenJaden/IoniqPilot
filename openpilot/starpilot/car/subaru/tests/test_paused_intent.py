@@ -7,10 +7,10 @@ import pytest
 from openpilot.cereal import messaging
 from openpilot.starpilot.aol.runtime import AxisDecision
 from openpilot.starpilot.aol.wire import IntentState
-from openpilot.starpilot.aol.tests.test_subaru_temporary_eps import stopped_feedback, leases
-from openpilot.starpilot.tests.test_ford_reverse_intent import PRODUCER, SESSION, change, native_change, sample
+from openpilot.starpilot.aol.tests.test_subaru_temporary_eps import baseline, stopped_feedback, leases
+from openpilot.starpilot.tests.test_ford_reverse_intent import NOW, PRODUCER, SESSION, change, native_change, sample
 from openpilot.starpilot.car.subaru.paused_intent import (
-  record_stopped_intent, retain_stopped_source, retain_stopped_source_feedback,
+  record_stopped_intent, retain_paddle_denial, retain_stopped_source, retain_stopped_source_feedback,
 )
 
 
@@ -394,3 +394,90 @@ def test_stopped_source_proof_depends_on_zero_wheel_speed_not_brake(brake_presse
     assert sd.aol_stopped_intent_proof is proof
     assert (leases(feedback), feedback.signature, intent.validUntilMonoTime, sd.aol_axis_decision) == before
   assert not retain_stopped_source(sd, state, intent, stamp, stamp + 200_000_001)
+
+
+@pytest.mark.parametrize('axis_first', (False, True), ids=('event-first', 'axis-first'))
+@pytest.mark.parametrize('hard_fault', (False, True), ids=('temporary', 'controls-mismatch'))
+def test_subaru_paddle_eps_onset_preserves_only_the_off_intent(axis_first, hard_fault):
+  cp, state, feedback, _, _, stamp = paused_case()
+  state.gearShifter = 'manumatic'
+  state.gasPressed = True
+  now = stamp + 20_000_000
+  earlier, later = int(feedback.signature[6]), stamp + 10_000_000
+  sm, _ = sample(cp, now, now, 3, active=False, requested=False, allowed=False,
+                 event_stamp=earlier if axis_first else later)
+  change(sm, 'aolAxisState', lambda a: (setattr(a, 'faultEventMonoTime', later if axis_first else earlier),
+                                       setattr(a, 'intentIntegrityEpoch', 0)))
+  event = sm.messages['onroadEvents'].as_builder()
+  event.onroadEvents = [{'name': 'pcmDisable', 'userDisable': True}, {'name': 'wrongGear', 'softDisable': True},
+                       {'name': 'gasPressedOverride'}, {'name': 'steerOverride'}]
+  if hard_fault:
+    event.onroadEvents = [*event.onroadEvents, {'name': 'controlsMismatch', 'immediateDisable': True}]
+  sm.messages['onroadEvents'] = event.as_reader()
+  before = leases(feedback), feedback.healthy_feedback_ns, feedback.healthy_native_ns
+  assert feedback.observe(sm, cp, state, now, latched=True, intent_producer_session=PRODUCER) == hard_fault
+  if not hard_fault:
+    assert feedback.pending_event == later
+    assert (leases(feedback), feedback.healthy_feedback_ns, feedback.healthy_native_ns) == before
+
+
+def denial_case(withdrawn, *, sig_src_offset_ms=0, sig_ack=True):
+  """One manumatic entry, evaluated 22 ms after the entry carState.
+
+  Road shape (2026-11-30, route 20): the entry carState is stamped src;
+  the Panda denial is observed 4 ms later and the axis withdrawal publish
+  5 ms later. The current axis sample carries a fresher carState (+18 ms)
+  and the evaluation cycle is src + 22 ms.
+  """
+  cp, state, feedback = baseline()
+  state.gearShifter = 'manumatic'
+  src = NOW + 10_000_000
+  sm, _ = sample(cp, src, src, 2, active=not withdrawn, requested=True, allowed=False,
+                 event_stamp=src)
+  a = sm.messages['aolAxisState'].aolAxisState
+  stamp = src + 5_000_000
+  feedback.signature = (str(a.sessionId), int(a.sequence), stamp, stamp, stamp + 30_000_000,
+    str(a.faultReason), int(a.faultEventMonoTime), str(a.faultSessionId),
+    src + sig_src_offset_ms, bool(a.lateralActive), bool(a.longitudinalActive),
+    bool(a.desiredLateral), bool(a.desiredLongitudinal), sig_ack,
+    str(a.intentProducerSessionId), int(a.intentIntegrityEpoch))
+  feedback.subaru_paddle_denial = None
+  denied = src + 4_000_000
+  current = src + 18_000_000
+  sm2, _ = sample(cp, current, denied, 3, active=False, requested=True, allowed=False,
+                  event_stamp=current)
+  return cp, state, feedback, sm2, denied, current, src + 22_000_000
+
+
+def test_paddle_denial_joins_when_the_withdrawal_was_consumed_first():
+  cp, state, feedback, sm, denied, stamp, now = denial_case(True)
+  axis = sm.messages['aolAxisState'].aolAxisState
+  assert retain_paddle_denial(feedback, sm, cp, state, axis, stamp, now,
+                              latched=True, producer=PRODUCER)
+  assert feedback.subaru_paddle_denial == (denied, PRODUCER, 1, True)
+
+
+def test_paddle_denial_still_joins_an_active_previous_signature():
+  cp, state, feedback, sm, denied, stamp, now = denial_case(False)
+  axis = sm.messages['aolAxisState'].aolAxisState
+  assert retain_paddle_denial(feedback, sm, cp, state, axis, stamp, now,
+                              latched=True, producer=PRODUCER)
+  assert feedback.subaru_paddle_denial == (denied, PRODUCER, 1, True)
+
+
+def test_paddle_denial_rejects_the_withdrawn_signature_of_an_established_pause():
+  # Same fresh publish stamp, but the OFF signature was sourced from a
+  # carState half a second before the denial: not this pause's onset.
+  cp, state, feedback, sm, denied, stamp, now = denial_case(True, sig_src_offset_ms=-500_000_000)
+  axis = sm.messages['aolAxisState'].aolAxisState
+  assert not retain_paddle_denial(feedback, sm, cp, state, axis, stamp, now,
+                                  latched=True, producer=PRODUCER)
+  assert feedback.subaru_paddle_denial is None
+
+
+def test_paddle_denial_rejects_an_unacknowledged_withdrawn_signature():
+  cp, state, feedback, sm, denied, stamp, now = denial_case(True, sig_ack=False)
+  axis = sm.messages['aolAxisState'].aolAxisState
+  assert not retain_paddle_denial(feedback, sm, cp, state, axis, stamp, now,
+                                  latched=True, producer=PRODUCER)
+  assert feedback.subaru_paddle_denial is None
