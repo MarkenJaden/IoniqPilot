@@ -1,3 +1,4 @@
+import { refreshRestartNeeds } from "./restart-needs.js"
 import { GxState } from "./state.js"
 import { PollTimer, connectionError } from "./polling.js"
 import { requestJson } from "./startup.js"
@@ -56,6 +57,7 @@ export const CloudProviderPage = {
         this.error = ""
         this.status = value
         this.syncCustomFields(value)
+        if (body) refreshRestartNeeds()
       } finally {
         if (this.request === controller) this.request = null
       }

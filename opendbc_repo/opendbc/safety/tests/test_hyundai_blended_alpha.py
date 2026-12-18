@@ -82,6 +82,19 @@ class TestHyundaiBlendedAlpha(unittest.TestCase):
       self.assertFalse(self.safety.safety_tx_hook(common.make_msg(self.bus, address,
         dat=b'\x03\x28\x03\x01\x00\x00\x00\x00')))
 
+  def test_hda1_fca_neutral_crc_and_factory_relay_guard(self):
+    self.select(False)
+    neutral = bytes.fromhex("8d000000c03f7f00")
+    self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x38D, dat=neutral)))
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(2, 0x38D, dat=neutral)))
+    for bit in range(64):
+      corrupt = bytearray(neutral)
+      corrupt[bit // 8] ^= 1 << (bit % 8)
+      self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x38D, dat=bytes(corrupt))))
+    self.safety.safety_rx_hook(common.make_msg(0, 0x38D, dat=neutral))
+    self.assertTrue(self.safety.get_relay_malfunction())
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x38D, dat=neutral)))
+
   def test_hda2_fca_exact_original_source_pattern_and_request_guards(self):
     self.select(True)
     for counter in range(15):
@@ -248,6 +261,26 @@ class TestHyundaiBlendedAlphaAol(unittest.TestCase):
   def warm(self):
     for _ in range(8):
       self.feed()
+
+  def test_hda2_idle_steering_has_one_forwarding_owner(self):
+    if self.release:
+      self.skipTest("Mixed Alpha Long requires the debug safety build")
+    self.reset(0x2014)
+    self.warm()
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), 0)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), 0)
+    steering = self.packer.make_can_msg_safety('LKAS', 0, {'COUNTER': 1, 'TORQUE_REQUEST': 0})
+    self.assertTrue(self.safety.safety_tx_hook(steering))
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), -1)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), 0)
+    camera = self.packer.make_can_msg_safety('CAM_0x2a4', 0, {'COUNTER': self.counter - 1})
+    self.assertTrue(self.safety.safety_tx_hook(camera))
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), -1)
+    self.assertEqual(self.request(3), 0)
+    self.now += 500_000
+    self.warm()
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), 0)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), 0)
 
   def test_hdai_withdrawal_consumes_valid_counter_without_output_credit(self):
     from opendbc.car.hyundai.hyundaican import hyundai_checksum
