@@ -3,16 +3,18 @@
 from dataclasses import asdict, dataclass, field, replace
 from bisect import bisect_left
 import hashlib
+from statistics import fmean
 
 from openpilot.starpilot.flm.offroad_analysis import analyze, MAX_WINDOWS, cohort, _spread, MAX_COHORT_WINDOWS
 from openpilot.starpilot.flm.offroad_baseline_windows import baseline_windows
 from openpilot.starpilot.flm.canonical_surface_adapter import NAMES as AMPLITUDE_NAMES
 from openpilot.starpilot.flm.offroad_residual import analyze_stable_windows
-from openpilot.starpilot.flm.offroad_evidence import read_point, whole_windows, eligible_points, tracking_metrics, window_demand
+from openpilot.starpilot.flm.offroad_evidence import read_point, whole_windows, eligible_points, tracking_metrics, window_demand, MAX_GAP_NS
 from openpilot.starpilot.flm.offroad_route import (
   latest_route, walk_completed_route, RouteInputCancelled, RouteReceipt, SelectedSourceReceipt, PartialRouteReceipt, route_permission,
 )
 from openpilot.starpilot.flm.runtime_adapter_registry import car_params_digest
+from openpilot.starpilot.flm.offroad_surface import ROUTE_NAMES, current_revision
 
 
 @dataclass(frozen=True)
@@ -119,8 +121,67 @@ def _separate_qualification(report, continuous, *, proposal_windows=None, route_
   ]
 
 
-def _recorded_tracking(windows):
-  """Measured route summary and one input-ordered window, never a trial result."""
+def _repeated_request_span(windows):
+  """Find near-center oscillation the car followed in contiguous original windows."""
+  section = []
+  best = ()
+  best_variance = 0.0
+  for window in windows:
+    points = window.points
+    first = points[0]
+    if window.domain != 'lateral_acceleration' or any(p.speed_mps < 15 for p in points):
+      section.clear()
+      continue
+    if section:
+      last = section[-1][-1]
+      if (first.route, first.segment, first.context_key) != (last.route, last.segment, last.context_key) or not (
+        0 < first.mono_ns - last.mono_ns <= MAX_GAP_NS
+      ):
+        section.clear()
+    section.append(points)
+    if len(section) < 6:
+      continue
+
+    span = tuple(p for part in section for p in part)
+    section.pop(0)
+    start = span[0].mono_ns
+    sample = _spread(span, 61)
+    if len(sample) != 61 or any(abs(p.mono_ns - start - i * 200_000_000) > MAX_GAP_NS for i, p in enumerate(sample)):
+      continue
+    desired = [p.desired for p in sample]
+    if fmean(map(abs, desired)) > .18 or max(map(abs, desired)) > .35:
+      continue
+
+    # Require four alternating excursions with at least 0.6 s between them.
+    mean = fmean(desired)
+    side = last_change = changes = 0
+    for i, value in enumerate(desired):
+      if abs(value - mean) >= .025:
+        current = 1 if value > mean else -1
+        if current != side and (not side or i - last_change >= 3):
+          changes += bool(side)
+          side, last_change = current, i
+    if changes < 3:
+      continue
+
+    # Compare to the original request at short, plausible response lags.
+    # Neither this observation nor its illustrative lag supplies tuning evidence.
+    actual = [p.actual for p in sample[3:]]
+    center = fmean(actual)
+    variance = fmean((a - center) ** 2 for a in actual)
+    if variance < .025 ** 2 or variance <= best_variance:
+      continue
+    for lag in range(4):
+      errors = [a - d for a, d in zip(actual, desired[3 - lag:len(desired) - lag], strict=True)]
+      bias = fmean(errors)
+      if fmean((e - bias) ** 2 for e in errors) <= .20 * variance:
+        best, best_variance = span, variance
+        break
+  return best
+
+
+def _recorded_tracking(windows, raw_windows):
+  """Measured route summary and one observed section, never a trial result."""
   import math
 
   ordered = sorted((w for rows in windows.values() for w in rows), key=lambda w: (w.points[0].segment, w.points[0].mono_ns))
@@ -128,19 +189,22 @@ def _recorded_tracking(windows):
     return None
   samples = sum(len(w.points) for w in ordered)
   squared_error = sum((p.desired - p.actual) ** 2 for w in ordered for p in w.points)
-  first = ordered[0]
+  raw = sorted((w for rows in raw_windows.values() for w in rows), key=lambda w: (w.points[0].route, w.points[0].segment, w.points[0].mono_ns))
+  repeated = _repeated_request_span(raw) if ordered[0].domain == 'lateral_acceleration' else ()
+  points = repeated or ordered[0].points
   return {
     'version': 1,
-    'domain': first.domain,
+    'domain': points[0].domain,
     'samples': samples,
     'windows': len(ordered),
     'error_rms': math.sqrt(squared_error / samples),
-    'route': first.points[0].route,
-    'segment': first.points[0].segment,
-    'source_start_ns': first.points[0].mono_ns,
-    'source_end_ns': first.points[-1].mono_ns,
-    'points': [[p.mono_ns, p.desired, p.actual] for p in _spread(first.points, 64)],
+    'route': points[0].route,
+    'segment': points[0].segment,
+    'source_start_ns': points[0].mono_ns,
+    'source_end_ns': points[-1].mono_ns,
+    'points': [[p.mono_ns, p.desired, p.actual] for p in _spread(points, 64)],
     'sampling': 'input_ordered_original_endpoints_no_interpolation',
+    **({'observation': 'followed_repeated_steering_request'} if repeated else {}),
   }
 
 
@@ -175,8 +239,12 @@ def _control_reconstructible(control, stamp):
   from openpilot.starpilot.flm.route_recording import schema_base
 
   schema = getattr(control, 'stage_schema_revision', '')
-  return bool((schema_base(schema) or schema) == 'torque-selected-stage-snapshot-v1'
-              and inputs.get('active') == 1.0 and inputs.get('safety_limited') in (0.0, 1.0))
+  schema_kind = schema_base(schema) or schema
+  if inputs.get('active') != 1.0 or inputs.get('safety_limited') not in (0.0, 1.0):
+    return False
+  return schema_kind == 'torque-selected-stage-snapshot-v1' or (
+    schema_kind == 'pid-selected-stage-snapshot-v2' and inputs.get('curvature_limited') == 0.0
+  )
 
 
 def continuous_control_window(window, timeline, metadata_for, expected):
@@ -221,7 +289,6 @@ def collect_route_inputs(root, route, *, permitted, walker=None, isolate_segment
   windows = {}
   stable_windows = {}
   baseline_tracking = {}
-  baseline_qualified = {}
   bookends = {}
   raw_windows = {}
   context_metadata = {}
@@ -251,7 +318,7 @@ def collect_route_inputs(root, route, *, permitted, walker=None, isolate_segment
       'controller_revision': control.controller_revision,
       'baseline_revision': control.baseline_revision,
       'domain': domain,
-      'baseline_values': control.baseline_values,
+      'baseline_values': getattr(control, 'tracking_baseline', ()) or control.baseline_values,
       'vehicle_model_anchor': control.vehicle_model_anchor,
       'route_scope': getattr(control, 'route_configuration_scope', ''),
       'route_revision': getattr(control, 'route_effect_revision', ''),
@@ -263,6 +330,8 @@ def collect_route_inputs(root, route, *, permitted, walker=None, isolate_segment
   def consume(segment, events):
     if isolate_segments:
       state['context'] = None  # Partial sections cannot inherit metadata across a missing section.
+    baseline_qualified = {}
+    segment_windows = {}
     companions = {}
     rows = {}
     controls = []
@@ -389,19 +458,23 @@ def collect_route_inputs(root, route, *, permitted, walker=None, isolate_segment
           run_context = context
         for context, runs in selected.items():
           for qualified in runs:
-            for duration, destination in ((2_000_000_000, windows), (6_000_000_000, stable_windows)):
+            for duration, destination in ((2_000_000_000, segment_windows), (6_000_000_000, stable_windows)):
               for window in whole_windows(tuple(qualified), duration_ns=duration):
                 if continuous_control_window(window, timeline, metadata_for, context_metadata[context]):
                   destination.setdefault(context, []).append(window)
                 else:
                   counts['whole_control_window_refusals'] += 1
 
-    # Known-zero proposals and their controller checks use the same original
-    # endpoints. Every intervening envelope still has to pass independently.
-    for context in baseline_tracking:
-      # Keep the published collection separate from the next segment's
-      # continuous-window appends; aliasing duplicates original identities.
-      windows[context] = list(baseline_qualified[context])
+    # Prefer checks on the observed baseline grid where the two grids overlap.
+    # Keep disjoint continuous windows, including in segments without a six-second baseline.
+    for context in baseline_qualified.keys() | segment_windows.keys():
+      baseline = baseline_qualified.get(context, ())
+      standalone = [
+        window for window in segment_windows.get(context, ())
+        if all(window.points[-1].mono_ns < child.points[0].mono_ns or child.points[-1].mono_ns < window.points[0].mono_ns
+               for child in baseline)
+      ]
+      windows.setdefault(context, []).extend(sorted([*baseline, *standalone], key=lambda w: w.points[0].mono_ns))
     if sum(map(len, windows.values())) + sum(map(len, stable_windows.values())) + sum(map(len, baseline_tracking.values())) > MAX_WINDOWS:
       raise ValueError('Whole-drive tracking window bound exceeded')
 
@@ -464,13 +537,25 @@ def collect_latest_steering_inputs(params, root, *, permitted, selected_route=No
   return route, collected
 
 
-def analyze_latest(params, root, previous, *, permitted, selected_route=None, evidence_bank=None, history_identity=None, on_progress=None):
+def analyze_latest(params, root, previous, *, permitted, selected_route=None, evidence_bank=None, history_identity=None, on_progress=None,
+                   on_inputs=None, refresh_inputs=None):
   permitted = route_permission(permitted)
   progress = {'on_progress': on_progress} if on_progress is not None else {}
-  if selected_route is None:
+  if refresh_inputs is not None:
+    from openpilot.starpilot.flm.offroad_route import verify_completed_source, _reading_progress
+
+    if selected_route is None:
+      raise ValueError('Selected original route required for evidence refresh')
+    route, collected = selected_route, refresh_inputs
+    sections = len(collected.receipt.segments)
+    _reading_progress(on_progress, 'verifying', sections, sections)
+    verify_completed_source(root, route, receipt=collected.receipt, permitted=permitted)
+  elif selected_route is None:
     route, collected = collect_latest_steering_inputs(params, root, permitted=permitted, **progress)
   else:
     route, collected = collect_latest_steering_inputs(params, root, permitted=permitted, selected_route=selected_route, **progress)
+  if on_inputs is not None:
+    on_inputs(collected)
   if on_progress is not None:
     from openpilot.starpilot.flm.offroad_route import _reading_progress
     _reading_progress(on_progress, 'checking', len(collected.receipt.segments), len(collected.receipt.segments))
@@ -483,7 +568,7 @@ def analyze_latest(params, root, previous, *, permitted, selected_route=None, ev
 
   identity = history_identity(collected.state['cp'])
   if identity is None:
-    return single  # Review this recording without pooling unidentified physical cars.
+    return replace(single, counts=dict(single.counts, history_skipped_vehicle_identity=1))
   skips = []
   try:
     history = evidence_bank.retain(collected, route, identity, permitted=permitted)
@@ -494,7 +579,7 @@ def analyze_latest(params, root, previous, *, permitted, selected_route=None, ev
       raise
     # Unreadable derived history provides no evidence. The independently
     # complete current recording can still be analyzed without that cache.
-    return replace(single, route_skips=(('Stored steering history', str(error)[:160]),))
+    return replace(single, counts=dict(single.counts, history_skipped_cache_error=1), route_skips=(('Stored steering history', str(error)[:160]),))
   pooled, sources, order = combine(collected, route, history, root=root, permitted=permitted, on_skip=lambda name, reason: skips.append((name, reason)))
   if skips:
     try:
@@ -506,7 +591,28 @@ def analyze_latest(params, root, previous, *, permitted, selected_route=None, ev
         raise
       skips.append(('Stored steering history', str(error)[:160]))
   result = _assess_inputs(route, pooled, previous, permitted=permitted, sources=sources, route_order=order)
-  return replace(result, single_drive=single, recorded_tracking=single.recorded_tracking, route_skips=tuple(skips))
+  # The pooled assessment includes the current drive even when it was not retained.
+  counts = dict(result.counts, history_current_windows=0)
+  if collected.quality_stops:
+    counts['history_skipped_quality_stop'] = 1
+  elif not any(rows for group in (collected.windows, collected.stable_windows, collected.baseline_tracking) for rows in group.values()):
+    counts['history_skipped_no_windows'] = 1
+  else:
+    current = next((row for row in history if row['receipt']['route_id'] == collected.receipt.route_id), None)
+    if current is None:
+      counts['history_skipped_capacity'] = 1
+    else:
+      counts['history_current_windows'] = len(current['windows'])
+  return replace(result, counts=counts, single_drive=single, recorded_tracking=single.recorded_tracking, route_skips=tuple(skips))
+
+
+def _recorded_values(metadata):
+  pairs = metadata['route_values']
+  if not pairs:
+    return dict.fromkeys(ROUTE_NAMES, 0.0) if not metadata['route_revision'] else None
+  if not current_revision(metadata['route_revision']) or tuple(n for n, _ in pairs) != ROUTE_NAMES:
+    return None
+  return dict(pairs)
 
 
 def _assess_inputs(route, collected, previous, *, permitted, sources=None, route_order=None):
@@ -541,7 +647,13 @@ def _assess_inputs(route, collected, previous, *, permitted, sources=None, route
   for key, values in sorted(proposal_windows.items()):
     if not values:
       continue
-    report = analyze(tuple(values), amplitude_prior, permitted=permitted, route_order=route_order, comparison=comparisons.get(key))
+    prior_values = amplitude_prior
+    if type(receipt) is PartialRouteReceipt:
+      recorded = _recorded_values(context_metadata[key])
+      if recorded is None:
+        continue
+      prior_values = {name: recorded[name] for name in AMPLITUDE_NAMES}
+    report = analyze(tuple(values), prior_values, permitted=permitted, route_order=route_order, comparison=comparisons.get(key))
     if key in proposal_grades:
       report['tracking_source_grade'] = proposal_grades[key]
       _separate_qualification(report, windows.get(key, ()), route_order=route_order, role_windows=values)
@@ -646,18 +758,27 @@ def _assess_inputs(route, collected, previous, *, permitted, sources=None, route
   for key, values in sorted(raw_windows.items()):
     if not values:
       continue
+    observed = merge_sources(collected.observed_sources.get(key, ()))
+    # An existing adjustment needs coverage at its recorded baseline.
+    # Unknown coordinates can still offer a first adjustment from the default.
+    covered = {window['identity'] for source in observed for window in source['windows']}
+    baselines = {}
+    if observed and covered == {window.identity for window in values}:
+      baselines = {name: value for name, value in observed[0]['coordinate_baselines'].items()
+                   if all(source['coordinate_baselines'].get(name) == value for source in observed[1:])}
     diagnostic.append(
       {
         'original_tracking_context_sha256': key,
-        **analyze(tuple(values), amplitude_prior, permitted=permitted),
+        **analyze(tuple(values), {name: baselines.get(name, 0.0) for name in AMPLITUDE_NAMES}, permitted=permitted),
+        'diagnostic_baselines': baselines,
         'qualification': 'recorded_tracking_only_not_controller_or_native_qualification',
         'automatic_application_allowed': False,
-        'observed_sources': merge_sources(collected.observed_sources.get(key, ())),
+        'observed_sources': observed,
       }
     )
   counts['diagnostic_whole_windows'] = sum(map(len, raw_windows.values()))
   return CompletedAssessment(
     receipt, reports, counts, state['cp'], (), route, tuple(quality_stops), tuple(diagnostic), tuple(stable),
-    _recorded_tracking(proposal_windows) or _recorded_tracking(raw_windows), sources,
+    _recorded_tracking(proposal_windows, raw_windows) or _recorded_tracking(raw_windows, raw_windows), sources,
   )
 

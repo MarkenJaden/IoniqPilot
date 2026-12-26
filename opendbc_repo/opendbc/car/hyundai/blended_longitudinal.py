@@ -3,6 +3,7 @@
 A caller must finish this transaction before publishing/construing active CP.
 Shared Ioniq and generic Hyundai initialization are intentionally independent.
 """
+import math
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
@@ -44,11 +45,7 @@ class TakeoverResult:
 
 
 def alpha_eligible(cp):
-  # Pinned original: classic non-legacy/non-unsupported eligibility plus the
-  # dedicated HDAII allowlist, whose only member is this exact platform.
-  return (is_blended(cp) and
-          not cp.flags & (HyundaiFlags.CANFD | HyundaiFlags.LEGACY | HyundaiFlags.UNSUPPORTED_LONGITUDINAL | HyundaiFlags.NON_SCC) and
-          not (cp.flags & HyundaiFlags.USE_FCA and not cp.flags & HyundaiFlags.CANFD_LKA_STEER_MSG))
+  return is_blended(cp) and not cp.flags & (HyundaiFlags.CANFD | HyundaiFlags.LEGACY | HyundaiFlags.UNSUPPORTED_LONGITUDINAL | HyundaiFlags.NON_SCC)
 
 
 def candidate_from_stock(cp, *, alpha_requested, native_qualified=False):
@@ -179,8 +176,17 @@ class BlendedLongitudinalController:
     from opendbc.car.hyundai import blended_longitudinal_can as can
     cp = self.owner.cp
     hda2 = bool(cp.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
-    messages = can.create_blended_adrv_messages(self.packer, self.CAN, frame) if hda2 else []
-    messages.extend(can.create_radar_aux_messages(self.packer, self.CAN, frame, hda2=hda2))
+    messages = can.create_blended_adrv_messages(self.packer, self.CAN, frame, CS, CC.enabled) if hda2 else []
+    sides = None
+    bars = 0
+    if hda2 and getattr(CS, "adrv_current", False):
+      bars = CC.hudControl.leadDistanceBars
+      stamp, tracks = CS.adrv_tracks
+      if frame % 5 == 0:
+        sides = (0., 0.)
+        if stamp and 0 <= CS.adrv_now - stamp <= 100_000_000 and CS.out.gearShifter in can.ADRV_0x51_FORWARD_GEARS:
+          sides = can.side_distances(tracks, math.radians(CS.adrv_radius_yaw_rate) / max(CS.adrv_speed, 1.))
+    messages.extend(can.create_radar_aux_messages(self.packer, self.CAN, frame, hda2=hda2, bars=bars, sides=sides))
     if frame % 2 == 0:
       from opendbc.car import structs
       jerk = 3.0 if CC.actuators.longControlState == structs.CarControl.Actuators.LongControlState.pid else 1.0
@@ -203,9 +209,9 @@ def _mixed_startup_qualified_uncached(cp, *, is_release=False, allow_marked=Fals
   from opendbc.car.hyundai.hyundaicanfd import CanBus
   declared = int(CAR.HYUNDAI_PALISADE_2023.config.flags)
   hda2 = bool(cp.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
-  dynamic = int(HyundaiFlags.HAS_LDA_BUTTON | HyundaiFlags.SEND_LFA)
+  dynamic = int(HyundaiFlags.HAS_LDA_BUTTON | HyundaiFlags.SEND_LFA | HyundaiFlags.USE_FCA)
   if hda2:
-    dynamic |= int(HyundaiFlags.CANFD_LKA_STEER_MSG | HyundaiFlags.USE_FCA)
+    dynamic |= int(HyundaiFlags.CANFD_LKA_STEER_MSG)
   if (is_release or int(cp.flags) & ~dynamic != declared or not alpha_eligible(cp) or cp.passive or cp.dashcamOnly or cp.notCar or
       cp.brand != 'hyundai' or cp.steerControlType != structs.CarParams.SteerControlType.torque or
       cp.alternativeExperience not in ((0, 32) if allow_marked else (0,)) or

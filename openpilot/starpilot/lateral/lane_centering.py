@@ -24,6 +24,8 @@ STRENGTH_BASELINE = 1.5
 STRENGTH_MAX = 2 * STRENGTH_BASELINE
 
 MIN_SPEED = 5.0
+MAX_MIN_SPEED = 44.704  # 100 mph
+SPEED_RAMP_MPS = 2.0
 MIN_LANE_PROB = 0.6
 MAX_LANE_STD = 0.3
 MIN_LANE_WIDTH = 2.6
@@ -64,6 +66,7 @@ class LaneCenteringSettings:
   e2e_authority: float = 0.5
   pause_on_signal: bool = True
   strength: float = STRENGTH_BASELINE
+  minimum_speed_mps: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -272,8 +275,19 @@ def _reader_geometry_key(model):
     return None
 
 
+def _damp_centering_reinforcement(correction: float, base: float, speed: float, position_error: float) -> float:
+  if correction * base <= 0.0:
+    return correction
+  road_speed = min(clip_scalar((speed - 8.0) / 2.5, 0.0, 1.0), clip_scalar((23.0 - speed) / 6.0, 0.0, 1.0))
+  centered = clip_scalar((0.35 - abs(position_error)) / 0.15, 0.0, 1.0)
+  accel = abs(base) * speed * speed
+  shallow = min(clip_scalar(accel / 0.07, 0.0, 1.0), clip_scalar((0.45 - accel) / 0.23, 0.0, 1.0))
+  return correction * (1.0 - 0.80 * road_speed * centered * shallow)
+
+
 class LaneCenteringController:
-  def __init__(self, *, body: BodyDimensions | None = None, body_required: bool = False) -> None:
+  def __init__(self, *, body: BodyDimensions | None = None, body_required: bool = False,
+               damp_centered_highway: bool = False) -> None:
     self._correction = 0.0
     self._position_trim = 0.0
     self._position_age = 0.0
@@ -283,6 +297,7 @@ class LaneCenteringController:
     self._tracker = SingleLineTracker()
     self._body = body
     self._body_required = body_required
+    self._damp_centered_highway = damp_centered_highway
     self._clearance_observation = None
 
   def reset(self) -> None:
@@ -308,7 +323,7 @@ class LaneCenteringController:
       source = self._clearance_observation
       measured = _finite_number(source.measured_curvature) if source is not None else None
       delay = _finite_number(source.lateral_delay_s) if source is not None else None
-      guarded = (0. if measured is None or delay is None else
+      guarded = (0. if source is None or measured is None or delay is None else
                  limit_correction(source.model, base, self._correction, measured, source.speed_mps, delay, self._body))
       if guarded != self._correction:
         self._position_trim *= abs(guarded / self._correction)
@@ -349,13 +364,16 @@ class LaneCenteringController:
       return candidate
     checked_delay = _finite_number(delay)
     delta = candidate - base
-    allowed = 0. if checked_delay is None else delta
-    if checked_delay is not None:
-      allowed = self._tracking_correction(base, allowed, measured, speed, checked_delay)
-      if self._body is not None:
-        allowed = limit_correction(model, base, allowed, measured, speed, checked_delay, self._body)
+    tracked = 0. if checked_delay is None else self._tracking_correction(base, delta, measured, speed, checked_delay)
+    allowed = tracked
+    if checked_delay is not None and self._body is not None:
+      allowed = limit_correction(model, base, tracked, measured, speed, checked_delay, self._body)
     if allowed != delta:
-      self._correction *= abs(allowed / delta)
+      if checked_delay is None or not 0. <= checked_delay <= 1. or allowed != tracked:
+        self._correction *= abs(allowed / delta)
+      else:
+        retained = max(0., abs(self._correction) - abs(delta - allowed))
+        self._correction = math.copysign(retained, self._correction)
       self._position_trim = clip_scalar(self._position_trim, -abs(allowed) * speed * speed, abs(allowed) * speed * speed)
     final = base + allowed
     self._remember_command(final)
@@ -373,7 +391,9 @@ class LaneCenteringController:
     offset = _finite_number(settings.offset_m) if isinstance(settings, LaneCenteringSettings) else None
     authority = _finite_number(settings.e2e_authority) if isinstance(settings, LaneCenteringSettings) else None
     strength = _finite_number(settings.strength) if isinstance(settings, LaneCenteringSettings) else None
+    minimum = _finite_number(settings.minimum_speed_mps) if isinstance(settings, LaneCenteringSettings) else None
     if (base is None or speed is None or dt is None or dt <= 0 or
+        minimum is None or (minimum != 0 and not MIN_SPEED <= minimum <= MAX_MIN_SPEED) or
         offset is None or authority is None or strength is None or not 0.5 <= strength <= STRENGTH_MAX or type(observation.model_sample_id) is not int or
         observation.model_sample_id < 0 or not isinstance(observation.mode, ControlMode) or
         type(observation.model_valid) is not bool or type(observation.lateral_active) is not bool or
@@ -386,7 +406,7 @@ class LaneCenteringController:
       self.reset()
       return self._result(base, "time_discontinuity")
     if not observation.mode.lateral_authority or not settings.enabled or not observation.lateral_active or \
-       not observation.model_valid or speed < MIN_SPEED:
+       not observation.model_valid or speed < MIN_SPEED or speed <= minimum:
       self.reset()
       return self._result(base, "inactive")
     if observation.driver_override:
@@ -402,6 +422,12 @@ class LaneCenteringController:
     except (AttributeError, TypeError, ValueError):
       self.reset()
       return self._result(base, "invalid_model")
+    # Taper above the cutoff and bound any correction retained while slowing down.
+    speed_gain = min(1.0, (speed - minimum) / SPEED_RAMP_MPS) if minimum else 1.0
+    if speed_gain < 1.0:
+      limit = MAX_CORRECTION * speed_gain
+      self._correction = clip_scalar(self._correction, -limit, limit)
+      self._position_trim = clip_scalar(self._position_trim, -limit * speed * speed, limit * speed * speed)
     if settings.pause_on_signal and observation.turn_signal_active:
       self._tracker.reset()
       return self._fade(base, dt, "signal_release")
@@ -458,6 +484,12 @@ class LaneCenteringController:
             limit = MAX_CORRECTION * speed * speed
             rate = clip_scalar(error * POSITION_GAIN * weight * strength / STRENGTH_BASELINE, -POSITION_MAX_JERK, POSITION_MAX_JERK)
             self._position_trim = clip_scalar(self._position_trim + rate * dt, -limit, limit)
+          if self._damp_centered_highway and self._tracker.side is None:
+            highway = clip_scalar((speed - 18.0) / 3.0, 0.0, 1.0)
+            centered = clip_scalar((0.32 - abs(position_error)) / 0.14, 0.0, 1.0)
+            target *= 1.0 - 0.75 * highway * centered
+          if self._tracker.side is None:
+            target = _damp_centering_reinforcement(target, base, speed, position_error)
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
         else:
           self._position_trim = 0.
@@ -472,7 +504,7 @@ class LaneCenteringController:
     else:
       self._position_trim = 0.
       self._position_age = 0.
-    step = (target - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
+    step = (target * speed_gain - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
     max_step = MAX_CORRECTION_JERK * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)
     self._correction = clip_scalar(self._correction, -MAX_CORRECTION, MAX_CORRECTION)

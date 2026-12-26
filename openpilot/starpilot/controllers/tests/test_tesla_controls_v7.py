@@ -9,7 +9,7 @@ from opendbc.car.structs import car
 from opendbc.car.tesla.values import TeslaFlags
 from openpilot.starpilot.common.car_control_config import (DEFAULT_BINDINGS, FIXED_BINDINGS, NO_ACTION, PARAM, SPEED_DOWN, SPEED_RESUME, SPEED_SET,
                                                            SPEED_UP, STALK_HOLD, STALK_TAP, STALK_TAP_FULL, effective_bindings, parse_assignments)
-from openpilot.starpilot.favorites.actions import BOOKMARK, CYCLE_PERSONALITY
+from openpilot.starpilot.favorites.actions import BOOKMARK, CYCLE_PERSONALITY, NAVIGATE_TO
 from openpilot.starpilot.tests.port_settings_fixture import Saved, request
 from openpilot.starpilot.tests.tesla_set_speed_fixture import switch, tesla
 from openpilot.starpilot.ui.tesla_controls_feature import (AOL_ACTION, AOL_KEY, AOL_NOTE, AOL_PENDING, KEYS, OPTIONS, PREFIX,
@@ -146,19 +146,19 @@ def test_shared_settings_exact_document_and_vehicle_guards(rig):
   assert rig.document() == {'version': 1, 'vehicle': 'TESLA_MODEL_3', 'bindings': {
     'right_wheel_left': {'key': BOOKMARK, 'value': None, 'label': 'Bookmark'}}}
   assert rig.row(LEFT).value == 'Bookmark'
-  assert not rig.feature.apply(request(row, 'Experimental Mode')), 'the row shown before the save is stale'
+  assert not rig.feature.apply(request(row, 'End to End')), 'the row shown before the save is stale'
   rig.cp.flags = int(rig.cp.flags) | int(TeslaFlags.AOL_SCREEN_BUTTON)
   # Reserved for screen-tap AOL this drive, but still assignable: the choice applies after the next startup.
   assert rig.row(SCREEN).available and rig.row(SCREEN).reason == AOL_PENDING
   current = rig.row(LEFT)
   rig.parked = False
   assert not rig.row(LEFT).available
-  assert not rig.feature.apply(request(current, 'Experimental Mode'))
+  assert not rig.feature.apply(request(current, 'End to End'))
   rig.parked = True
-  assert not rig.feature.apply(replace(request(current, 'Experimental Mode'), vehicle_fingerprint='TESLA_MODEL_Y'))
-  assert not rig.feature.apply(replace(request(current, 'Experimental Mode'), vehicle_fingerprint=None))
+  assert not rig.feature.apply(replace(request(current, 'End to End'), vehicle_fingerprint='TESLA_MODEL_Y'))
+  assert not rig.feature.apply(replace(request(current, 'End to End'), vehicle_fingerprint=None))
   assert rig.document()['bindings']['right_wheel_left']['key'] == BOOKMARK
-  assert rig.feature.apply(request(current, 'Experimental Mode'))
+  assert rig.feature.apply(request(current, 'End to End'))
 
 
 def test_unassigned_removes_a_binding_and_is_kept_over_a_default(rig):
@@ -223,6 +223,21 @@ def test_set_speed_to_adds_its_speed_in_the_device_units(rig):
   assert rig.feature.apply(request(metric, '110')) and rig.document()['bindings']['right_wheel_left']['value'] == 110.
 
 
+def test_saved_place_can_be_assigned_to_a_wheel_nudge_in_both_editors(rig, monkeypatch):
+  from openpilot.starpilot.galaxy.tesla_controls import GalaxyTeslaControls
+
+  label, key = 'Go to Library', NAVIGATE_TO + 'a' * 20
+  monkeypatch.setattr(TeslaControlsFeature, 'navigation_options', lambda _: {label: key})
+  assert label in rig.row(LEFT).choices
+  assert label not in rig.row(SCREEN).choices
+  assert rig.choose(LEFT, label)
+  assert parse_assignments(rig.saved(PARAM))['bindings']['right_wheel_left']['key'] == key
+  galaxy = GalaxyTeslaControls(rig.feature.owner)
+  right = next(row for row in galaxy.rows() if row.key == PREFIX + 'right_wheel_right')
+  assert label in right.choices and galaxy.apply(request(right, label))
+  assert rig.document()['bindings']['right_wheel_right']['key'] == key
+
+
 @pytest.mark.parametrize('selected,comma', [(True, True), (True, False), (False, True)])
 def test_set_speed_to_says_when_it_needs_the_switch(tmp_path, selected, comma):
   rig = Rig(tmp_path, tesla(selected=selected))
@@ -271,11 +286,11 @@ def test_assignments_saved_on_the_other_model_are_used_and_kept(tmp_path, here, 
   rig.params.put(PARAM, json.dumps(saved).encode(), block=True)
   row = rig.row(LEFT)
   assert row.value == 'Bookmark' and row.available
-  assert rig.choose(PREFIX + 'right_wheel_right', 'Experimental Mode')
+  assert rig.choose(PREFIX + 'right_wheel_right', 'End to End')
   document = rig.document()
   assert document['vehicle'] == here
   assert document['bindings']['right_wheel_left'] == saved['bindings']['right_wheel_left']
-  assert document['bindings']['right_wheel_right']['label'] == 'Experimental Mode'
+  assert document['bindings']['right_wheel_right']['label'] == 'End to End'
 
 
 def test_three_finger_tap_can_be_always_on_lateral_on_off(rig):

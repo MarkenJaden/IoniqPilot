@@ -2,6 +2,7 @@
 import random
 import unittest
 
+from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.common import CANPackerSafety
@@ -651,6 +652,219 @@ class TestHyundaiSoftwareCruiseSafety(unittest.TestCase):
           self.assertFalse(safety.safety_tx_hook(button(2)))
           feed(cruise=True, speed=15, brake=True, count=3)
           self.assertFalse(safety.safety_tx_hook(button(2)))
+
+
+class TestHyundaiI30StockCruiseSafety(unittest.TestCase):
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.packer = CANPackerSafety("hyundai_can_generated")
+    self.safety.init_tests()
+    self.safety.set_alternative_experience(0)
+    self.assertEqual(self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0x6200), 0)
+
+  def _lkas(self, bus, counter, torque=0, request=False, corrupt=False):
+    def add_crc(msg):
+      addr, data, source = msg
+      data = bytearray(data)
+      data[6] = hyundai_checksum(data[:6] + data[7:]) ^ int(corrupt)
+      return addr, data, source
+
+    values = {"CF_Lkas_MsgCount": counter, "CR_Lkas_StrToqReq": torque, "CF_Lkas_ActToi": request}
+    return self.packer.make_can_msg_safety("LKAS11", bus, values, fix_checksum=add_crc)
+
+  def _engage_stock_cruise(self):
+    frames = (
+      ("CLU11", {"CF_Clu_CruiseSwState": 2}, None),
+      ("EMS16", {}, checksum),
+      ("WHL_SPD11", {"WHL_SPD_FL": 15, "WHL_SPD_RR": 15}, checksum),
+      ("TCS13", {}, checksum),
+      ("MDPS12", {"CR_Mdps_StrColTq": 0}, None),
+      ("SCC12", {"ACCMode": 1}, checksum),
+    )
+    for name, values, fix_checksum in frames:
+      bus = 2 if name == "SCC12" else 0
+      self.assertTrue(self.safety.safety_rx_hook(self.packer.make_can_msg_safety(name, bus, values, fix_checksum=fix_checksum)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.safety_config_valid())
+
+  def test_steering_requires_fresh_camera_and_stock_cruise(self):
+    self.assertFalse(self.safety.safety_tx_hook(self._lkas(0, 0, torque=1, request=True)))
+    self._engage_stock_cruise()
+    for count in (0, 1):
+      self.assertTrue(self.safety.safety_rx_hook(self._lkas(2, count)))
+    self.assertFalse(self.safety.safety_tx_hook(self._lkas(0, 0, torque=1, request=True, corrupt=True)))
+    self.assertFalse(self.safety.safety_tx_hook(self._lkas(0, 0, torque=91, request=True)))
+    self.assertTrue(self.safety.safety_tx_hook(self._lkas(0, 0, torque=1, request=True)))
+
+    self.safety.set_timer(30_001)
+    self.assertFalse(self.safety.safety_tx_hook(self._lkas(0, 1, torque=1, request=True)))
+
+  def test_steering_limits(self):
+    self._engage_stock_cruise()
+    for count in (0, 1):
+      self.assertTrue(self.safety.safety_rx_hook(self._lkas(2, count)))
+
+    def allowed(torque, last):
+      self.safety.set_desired_torque_last(last)
+      self.safety.set_rt_torque_last(last)
+      return self.safety.safety_tx_hook(self._lkas(0, 0, torque=torque, request=True))
+
+    for sign in (-1, 1):
+      for torque, last, expected in ((320, 317, True), (321, 320, False), (3, 0, True), (4, 0, False)):
+        with self.subTest(torque=sign * torque, last=sign * last):
+          self.assertEqual(allowed(sign * torque, sign * last), expected)
+
+  def test_forwarding_releases_when_camera_or_topology_conflicts(self):
+    self._engage_stock_cruise()
+    for count in (0, 1):
+      self.assertTrue(self.safety.safety_rx_hook(self._lkas(2, count)))
+    self.assertTrue(self.safety.safety_tx_hook(self._lkas(0, 0, torque=1, request=True)))
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._lkas(2, 2)), -1)
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._lkas(2, 2, torque=1, request=True)), 0)
+    self.assertTrue(self.safety.safety_rx_hook(self._lkas(2, 3, corrupt=True)))
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._lkas(2, 4)), 0)
+
+    for count in (4, 5):
+      self.assertTrue(self.safety.safety_rx_hook(self._lkas(2, count)))
+    self.assertTrue(self.safety.safety_tx_hook(self._lkas(0, 1, torque=1, request=True)))
+    for addr in (0x38D, 0x420, 0x421, 0x485):
+      self.assertEqual(self.safety.safety_fwd_packet_hook(common.make_msg(2, addr, 8)), 0)
+    self.assertTrue(self.safety.safety_rx_hook(common.make_msg(0, 0x421, 8)))
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._lkas(2, 6)), 0)
+    self.assertFalse(self.safety.safety_tx_hook(self._lkas(0, 2, torque=1, request=True)))
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x421, 8)))
+
+
+class TestHyundaiI30StockSlcSafety(unittest.TestCase):
+  RES, SET = 1, 2
+
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.packer = CANPackerSafety("hyundai_can_generated")
+    self._configure()
+
+  def _configure(self, param=0x7200, experience=0):
+    self.safety.init_tests()
+    self.safety.set_timer(0)
+    self.safety.set_alternative_experience(experience)
+    self.assertEqual(self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, param), 0)
+    self.now = self.ticks = self.cluster_count = 0
+
+  def _rx(self, name, values, bus=0, fix_checksum=None):
+    self.safety.safety_rx_hook(self.packer.make_can_msg_safety(name, bus, values, fix_checksum=fix_checksum))
+
+  def _button(self, button, counter, bus=2, main=0):
+    return self.packer.make_can_msg_safety("CLU11", bus, {"CF_Clu_CruiseSwState": button, "CF_Clu_CruiseSwMain": main,
+                                                          "CF_Clu_AliveCnt1": counter % 16})
+
+  def _tick(self, dt=20_000, speed=30, brake=0, gas=0, acc=1, set_speed=80, main=1, button=0, cluster=True, scc11=True, scc12=True):
+    self.now += dt
+    self.ticks += 1
+    count = self.ticks % 16
+    self.safety.set_timer(self.now)
+    self._rx("EMS16", {"CF_Ems_AclAct": gas, "AliveCounter": count % 4}, fix_checksum=checksum)
+    self._rx("WHL_SPD11", {**{f"WHL_SPD_{w}": speed for w in ("FL", "FR", "RL", "RR")},
+                           "WHL_SPD_AliveCounter_LSB": count & 3, "WHL_SPD_AliveCounter_MSB": count >> 2}, fix_checksum=checksum)
+    self._rx("TCS13", {"DriverOverride": 2 if brake else 0, "AliveCounterTCS": count % 8}, fix_checksum=checksum)
+    self._rx("MDPS12", {"CR_Mdps_StrColTq": 0})
+    if scc11:
+      self._rx("SCC11", {"MainMode_ACC": main, "VSetDis": set_speed}, bus=2)
+    if scc12:
+      self._rx("SCC12", {"ACCMode": acc, "CR_VSM_Alive": count}, bus=2, fix_checksum=checksum)
+    if cluster:
+      self.cluster_count += 1
+      self.safety.safety_rx_hook(self._button(button, self.cluster_count, bus=0))
+
+  def _engage(self):
+    self._tick(acc=0)
+    self._tick(acc=0, button=self.SET)
+    self._tick()
+    self._tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def _tx(self, button=RES, step=1, **kwargs):
+    return self.safety.safety_tx_hook(self._button(button, self.cluster_count + step, **kwargs))
+
+  def test_needs_marker(self):
+    self._engage()
+    self.assertTrue(self._tx())
+    self._configure(0x6200)
+    self._engage()
+    self.assertFalse(self._tx())
+    self._configure(experience=32)
+    for _ in range(4):
+      self._tick()
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx())
+
+  def test_only_res_and_set_to_the_camera(self):
+    self._engage()
+    for button in (self.RES, self.SET):
+      self._tick(dt=100_000)
+      self.assertTrue(self._tx(button))
+    self._tick(dt=100_000)
+    for button in (0, 3, 4, 5, 6, 7):
+      self.assertFalse(self._tx(button))
+    self.assertFalse(self._tx(bus=0))
+    self.assertFalse(self._tx(main=1))
+    for step in (0, 2):
+      self.assertFalse(self._tx(step=step))
+
+  def test_blocked_without_engaged_factory_cruise(self):
+    for state in ({"brake": 1}, {"gas": 1}, {"speed": 0}, {"acc": 2}, {"main": 0}, {"set_speed": 0}, {"set_speed": 255},
+                  {"button": 1}, {"button": 4}):
+      with self.subTest(state=state):
+        self._configure()
+        self._engage()
+        self._tick(dt=100_000)
+        self.assertTrue(self._tx())
+        self._tick(dt=100_000, **state)
+        self.assertFalse(self._tx())
+
+  def test_needs_fresh_cluster_and_cruise_frames(self):
+    self._engage()
+    self._tick(dt=20_000, cluster=False)
+    self._tick(dt=20_001, cluster=False)
+    self.assertFalse(self._tx())
+    self._tick()
+    self.assertTrue(self._tx())
+    for missing in ({"scc11": False}, {"scc12": False}):
+      with self.subTest(missing=missing):
+        self._tick(dt=100_000)
+        self._tick(dt=30_000, **missing)
+        self._tick(dt=30_001, **missing)
+        self.assertFalse(self._tx())
+        self._tick(dt=100_000)
+        self.assertTrue(self._tx())
+
+  def test_press_shape(self):
+    self._engage()
+    self.assertTrue(self._tx())
+    self.assertFalse(self._tx())  # a second frame for the same cluster frame ends the press
+    self._tick()
+    self.assertFalse(self._tx())
+    self._tick(dt=100_000)
+    for _ in range(6):
+      self.assertTrue(self._tx())
+      self._tick()
+    self.assertFalse(self._tx())
+    self._tick(dt=100_000)
+    self.assertTrue(self._tx(self.RES))
+    self._tick()
+    self.assertFalse(self._tx(self.SET))
+    self._tick(dt=100_000)
+    self.assertTrue(self._tx())
+    self._tick(dt=60_000)
+    self.assertFalse(self._tx())  # released for less than 80 ms
+
+  def test_replaced_cluster_frame_is_not_forwarded(self):
+    self._engage()
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._button(0, self.cluster_count + 1, bus=0)), 2)
+    self.assertTrue(self._tx())
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._button(0, self.cluster_count + 1, bus=0)), -1)
+    self.assertEqual(self.safety.safety_fwd_packet_hook(self._button(1, self.cluster_count + 1, bus=0)), 2)
+    self._tick()
+    self.assertFalse(self._tx())  # the driver button reached the camera, so the press is over
 
 
 if __name__ == "__main__":

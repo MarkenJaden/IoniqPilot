@@ -95,6 +95,11 @@ struct StarPilotCarControl @0x81c2f05a394cf4af {
       activeDirection @2 :Text;
     }
     version @12 :UInt16;
+    source @13 :Text;
+    observationMonoTime @14 :UInt64;
+    distanceKnown @15 :Bool;
+    totalsKnown @16 :Bool;
+    phoneCardState @17 :Text;  # Display only. Empty for the normal maneuver card.
   }
 
   phoneGps @3 :StarPilotCarState.Gps;  # sourceMonoTime is comma receive time minus the phone's fix age
@@ -107,6 +112,8 @@ struct StarPilotCarControl @0x81c2f05a394cf4af {
     safetyModel @3 :UInt16;
     safetyParam @4 :UInt16;
     lateralOffset @5 :Float32;
+    upsideDown @6 :Bool;  # NAPRadarUpsideDown; absent in older records = false
+    ignoreHwFail @7 :Bool;  # Ignore Radar Hardware Fault; absent in older records = false
   }
 
   struct PreapPedalStartup {
@@ -223,6 +230,10 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   steeringLimitInfo @39 :StarPilotCarControl.SteeringLimitInfo;
   toyotaCruise @38 :ToyotaCruise;
   gmRegenGear @40 :Bool;
+  toyotaDashGap @41 :UInt8;  # 0 unavailable, 1 far, 2 medium, 3 close
+  toyotaRadarBrakeHold @42 :Bool;  # paired carState is in the brake-only Prius radar hold
+  preapRadarStatus @43 :UInt8;  # Tesla pre-AP radar: 0 = leads available, 1 = points withheld, 2 = radar silent
+  preapFollowDial @44 :UInt8;  # Tesla pre-AP cruise-stalk distance dial: 1..7, 0 = not reported
 
   struct ToyotaCruise {
     version @0 :UInt16;
@@ -282,6 +293,7 @@ struct StarPilotLongitudinalPlan @0xda96579883444c35 {
   forceStopEpisodeMonoTime @6 :UInt64;
   departureAlertKind @7 :UInt8; # 0: none, 1: green-light advisory, 2: lead departing
   departureAlertMonoTime @8 :UInt64; # Original advisory model-source timestamp, ns
+  extraBoostMps2 @9 :Float32;
 }
 
 struct SlcState @0xa1680744031fdb2d {
@@ -528,6 +540,8 @@ struct SlcAction @0x9ccdc8676701b412 {
     pulseGlideToggle @11;
     disengageRequest @12;
     cruiseStep @13;
+    disengageLateral @14;
+    controllerAolToggle @15;
   }
 }
 
@@ -556,6 +570,7 @@ struct SlcCruiseEvent @0xcd96dafb67a082d0 {
     cpFingerprint @2 :Text;
     engaged @3 :Bool;
     notArmed @4 :Bool;
+    brakeHandoff @5 :Bool;
   }
 
   enum Kind {
@@ -1030,6 +1045,7 @@ struct AolAxisState @0xfc6241ed8877b611 {
     # Inventory shares the wire's CLOCK_MONOTONIC observed/expiry lease.
     sourcePandaStatesMonoTime @14 :UInt64;
     pandaInventory @15 :List(PandaSlot);
+    teslaCoopTakeover @16 :Bool;
 
     struct PandaSlot {
       slotIndex @0 :UInt16;
@@ -1235,6 +1251,21 @@ struct MapdOut @0xa4f1eb3323f5f582 {
   previewBoundaryId @36 :Text;
   previewWayId @37 :Int64;
 
+  # Optional local junction geometry from the matched road and the same GPS fix.
+  # Corroboration only: not a route, turn legality, or control authority.
+  navigationBranches @38 :List(NavigationBranch);
+
+  struct NavigationBranch {
+    wayId @0 :Int64;
+    junctionLatitude @1 :Float64;
+    junctionLongitude @2 :Float64;
+    distanceMeters @3 :Float32;
+    angleDegrees @4 :Float32;  # Negative left, positive right, zero straight.
+    roadName @5 :Text;
+    highwayClass @6 :HighwayClass;
+    exitNumber @7 :Text;  # Signed exit at the ramp entry, when known.
+  }
+
   enum SampleStatus {
     unknown @0;
     noGps @1;
@@ -1249,6 +1280,7 @@ struct MapdOut @0xa4f1eb3323f5f582 {
     internal @1;
     external @2;
     car @3;
+    phone @4;  # Galaxy companion app fix, sparse and late
   }
 
   enum RoadContext @0xabefa88b9563dbae {

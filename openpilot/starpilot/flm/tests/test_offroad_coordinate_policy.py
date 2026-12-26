@@ -63,6 +63,27 @@ class TestCrossDriveEvidence(unittest.TestCase):
     collected = RecordedInputs(receipt, {'cp': cp}, {context: windows}, {}, {}, {}, {}, {context: metadata}, {}, [])
     return collected, inventory
 
+  def test_history_counts_describe_current_recording_before_pooling(self):
+    from openpilot.starpilot.flm.offroad_history import EvidenceBank
+    from openpilot.starpilot.flm.offroad_processor import analyze_latest
+
+    with tempfile.TemporaryDirectory() as directory:
+      bank = EvidenceBank(Path(directory) / 'cache')
+      for i, reason in enumerate((None, 'quality_stop', 'no_windows'), start=1):
+        current, inventory = self.inputs(i)
+        if reason == 'quality_stop':
+          current.quality_stops.append({'reason': 'declared quality stop'})
+        if reason == 'no_windows':
+          current.windows.clear()
+        with patch('openpilot.starpilot.flm.offroad_processor.collect_latest_steering_inputs', return_value=(inventory, current)):
+          result = analyze_latest(None, None, values(), permitted=lambda: True, evidence_bank=bank, history_identity=lambda cp: 'same')
+        self.assertEqual(len(bank.read('same')), 1)
+        if reason:
+          self.assertEqual(result.counts['history_skipped_' + reason], 1)
+          self.assertEqual(result.counts['history_current_windows'], 0)
+        else:
+          self.assertGreater(result.counts['history_current_windows'], 0)
+
   def test_four_sparse_drives_persist_and_support_one_independent_turn_recommendation(self):
     from openpilot.starpilot.flm.offroad_history import EvidenceBank, combine
     from openpilot.starpilot.flm.offroad_processor import _assess_inputs
@@ -656,7 +677,7 @@ class TestAllThirtyCoordinateProposals(unittest.TestCase):
     roles = trial()['before']
     selector = object.__new__(StableRouteSelector)
     selector.previous = values()
-    selector.rows = dict.fromkeys(roles['training']['windows'] + roles['heldout']['windows'], [])
+    selector.rows = {key: [] for key in roles['training']['windows'] + roles['heldout']['windows']}
     training = coordinate_candidates(self.observations('low_speed_unwillingness', 2), values())
     frozen = json.loads(json.dumps(training))
     for heldout in (training, [], coordinate_candidates(self.observations('early_turn_in', 2), values())):
@@ -1170,6 +1191,29 @@ class TestRecordedRecommendationMetadata(unittest.TestCase):
 
     cohorts = [{'whole_windows': 6, 'proposal': proposal} for proposal in proposals]
     return SimpleNamespace(groups=({'cohorts': cohorts},), diagnostic_groups=())
+
+  def test_unwind_suggestions_use_the_recorded_baseline_after_acceptance(self):
+    from types import SimpleNamespace
+
+    from openpilot.starpilot.flm.offroad_worker import recorded_recommendations
+
+    left, right = 'unwind_taper_left', 'unwind_taper_right'
+    diagnostic = {
+      'original_tracking_context_sha256': 'declared',
+      'cohorts': [{'whole_windows': count, 'provisional_proposal': {'parameter': name, 'delta': .005}}
+                  for name, count in ((left, 3), (right, 5))],
+    }
+    assessment = SimpleNamespace(groups=(), diagnostic_groups=[diagnostic])
+    starter = recorded_recommendations(assessment, values(), {})
+    assert {row['parameter']: row['target'] for row in starter} == {left: .005, right: .005}
+    after_left = recorded_recommendations(assessment, values() | {left: .005}, {})
+    assert [row['parameter'] for row in after_left] == [right]
+    assert recorded_recommendations(assessment, values() | {left: .06, right: .06}, {}) == []
+
+    diagnostic['diagnostic_baselines'] = {left: .06, right: .06}
+    fresh = recorded_recommendations(assessment, values() | {left: .06, right: .06}, {})
+    assert {row['parameter']: row['target'] for row in fresh} == {left: .065, right: .065}
+    assert recorded_recommendations(assessment, values() | {left: .065, right: .065}, {}) == []
 
   def test_captured_unconfirmed_profile_is_visible_without_promoting_it(self):
     from openpilot.starpilot.flm.offroad_worker import recorded_recommendations
@@ -1737,7 +1781,7 @@ class TestGrowingEvidenceRefresh(unittest.TestCase):
         raise ValueError('Declared source unavailable')
       worker = module.OffroadWorker(params, directory, Path(directory) / 'cache', permitted=lambda: True, assessor=assess)
       revision = ['first-history']
-      self.enterContext(patch.object(worker, 'evidence_bank', SimpleNamespace(revision=lambda: revision[0])))
+      self.enterContext(patch.object(worker, 'evidence_bank', SimpleNamespace(revision=lambda: revision[0], cache=worker.cache)))
       worker.cache.checkpoint({'input_fingerprint': worker._snapshot(latest), 'result': {
         'status': 'collecting', 'reason': 'declared', 'evidence_revision': revision[0]}})
       self.assertEqual(worker.run_once()['reason'], 'declared')
@@ -1827,7 +1871,7 @@ class TestProvisionalRecommendations(unittest.TestCase):
     roles = trial()['before']
     selector = object.__new__(StableRouteSelector)
     selector.previous = values()
-    selector.rows = dict.fromkeys(roles['training']['windows'] + roles['heldout']['windows'], [])
+    selector.rows = {key: [] for key in roles['training']['windows'] + roles['heldout']['windows']}
     train = {'values': dict(values(), turn_in_boost_left=.005)}
 
     def profile(ids, cohort):

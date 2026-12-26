@@ -82,6 +82,19 @@ class TestHyundaiBlendedAlpha(unittest.TestCase):
       self.assertFalse(self.safety.safety_tx_hook(common.make_msg(self.bus, address,
         dat=b'\x03\x28\x03\x01\x00\x00\x00\x00')))
 
+  def test_hda1_fca_neutral_crc_and_factory_relay_guard(self):
+    self.select(False)
+    neutral = bytes.fromhex("8d000000c03f7f00")
+    self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x38D, dat=neutral)))
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(2, 0x38D, dat=neutral)))
+    for bit in range(64):
+      corrupt = bytearray(neutral)
+      corrupt[bit // 8] ^= 1 << (bit % 8)
+      self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x38D, dat=bytes(corrupt))))
+    self.safety.safety_rx_hook(common.make_msg(0, 0x38D, dat=neutral))
+    self.assertTrue(self.safety.get_relay_malfunction())
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x38D, dat=neutral)))
+
   def test_hda2_fca_exact_original_source_pattern_and_request_guards(self):
     self.select(True)
     for counter in range(15):
@@ -219,17 +232,45 @@ class TestHyundaiBlendedAlphaAol(unittest.TestCase):
     self.safety.set_timer(self.now)
     self.safety.set_aol_test_heartbeat(True)
 
+  def test_motion_and_side_displays_do_not_grant_control(self):
+    from opendbc.car.hyundai import blended_longitudinal_can as can
+    from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+    from types import SimpleNamespace
+
+    for ae in (0, 32):
+      self.reset(0x2014, ae)
+      for counter, speed in enumerate((0., 0.29, 0.30, 24.5, 31.)):
+        data = can.adrv_0x51_can_canfd_blended_data(counter, True, False, speed, 1.85, -4.3, counter > 0)
+        self.assertEqual(self.safety.safety_tx_hook(common.make_msg(0, 0x51, dat=data)), not self.release)
+      for bars in range(1, 5):
+        for address, data, bus in can.create_radar_aux_messages(self.packer, SimpleNamespace(ECAN=1), bars * 5,
+                                                               hda2=True, bars=bars, sides=(10.5, 69.)):
+          if address in (0x398, 0x399, 0x39A):
+            self.assertEqual(self.safety.safety_tx_hook(common.make_msg(bus, address, dat=data)), not self.release)
+            bad = bytearray(data)
+            bad[0] ^= 1
+            if address != 0x398 or bars != 3:
+              self.assertFalse(self.safety.safety_tx_hook(common.make_msg(bus, address, dat=bytes(bad))))
+      self.assertFalse(self.safety.get_controls_allowed())
+      self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+      for index in (3, 10, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31):
+        self.reset(0x2014, ae)
+        bad = bytearray(can.adrv_0x51_can_canfd_blended_data(0, True, False, 23., 0., 0., True))
+        bad[index] ^= 4
+        bad[:2] = hkg_can_fd_checksum(0x51, None, bad).to_bytes(2, 'little')
+        self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, 0x51, dat=bytes(bad))))
+
   def request(self, mask):
     self.safety.aol_set_host_request(mask)
     return self.safety.aol_get_permission_mask()
 
-  def feed(self, *, button=0, lda=False, gas=False, brake=False, available=True, omit=None):
+  def feed(self, *, button=0, lda=False, gas=False, brake=False, available=True, omit=None, speed=0):
     self.safety.set_timer(self.now)
     c = self.counter
     self.counter += 1
     messages = (
       ('EMS16', {'AliveCounter': c % 4, 'CF_Ems_AclAct': int(gas)}, True),
-      ('WHL_SPD11', {'WHL_SPD_AliveCounter_LSB': c % 4, 'WHL_SPD_AliveCounter_MSB': (c // 4) % 4}, True),
+      ('WHL_SPD11', {'WHL_SPD_FL': speed, 'WHL_SPD_AliveCounter_LSB': c % 4, 'WHL_SPD_AliveCounter_MSB': (c // 4) % 4}, True),
       ('TCS13', {'AliveCounterTCS': c % 8, 'ACCEnable': 0 if available else 1,
                  'DriverOverride': 2 if brake else 0}, True),
       ('MDPS12', {'CR_Mdps_StrColTq': 0}, False),
@@ -248,6 +289,26 @@ class TestHyundaiBlendedAlphaAol(unittest.TestCase):
   def warm(self):
     for _ in range(8):
       self.feed()
+
+  def test_hda2_idle_steering_has_one_forwarding_owner(self):
+    if self.release:
+      self.skipTest("Mixed Alpha Long requires the debug safety build")
+    self.reset(0x2014)
+    self.warm()
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), 0)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), 0)
+    steering = self.packer.make_can_msg_safety('LKAS', 0, {'COUNTER': 1, 'TORQUE_REQUEST': 0})
+    self.assertTrue(self.safety.safety_tx_hook(steering))
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), -1)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), 0)
+    camera = self.packer.make_can_msg_safety('CAM_0x2a4', 0, {'COUNTER': self.counter - 1})
+    self.assertTrue(self.safety.safety_tx_hook(camera))
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), -1)
+    self.assertEqual(self.request(3), 0)
+    self.now += 500_000
+    self.warm()
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), 0)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x2A4), 0)
 
   def test_hdai_withdrawal_consumes_valid_counter_without_output_credit(self):
     from opendbc.car.hyundai.hyundaican import hyundai_checksum
@@ -514,6 +575,85 @@ class TestHyundaiBlendedAlphaAol(unittest.TestCase):
     self.feed()
     self.feed(lda=True)
     self.assertEqual(self.request(1), 0 if self.release else 1)
+
+  def test_hdai_stock_neutral_turn_and_missing_release(self):
+    from opendbc.car.hyundai.hyundaican import hyundai_checksum
+
+    def send(counter, active):
+      data = bytearray(self.packer.make_can_msg('LKAS11', 0, {'CR_Lkas_StrToqReq': 0, 'CF_Lkas_ActToi': active, 'CF_Lkas_MsgCount': counter})[1])
+      data[0] = hyundai_checksum(bytes(data[1:]))
+      self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x340, dat=bytes(data))))
+
+    for case in ('left', 'right', 'idle', 'straight', 'stale', 'status', 'wrong_bus', 'lost_release'):
+      with self.subTest(case=case):
+        self.reset(0x2000)
+        for i in range(9):
+          self.assertTrue(self.safety.safety_rx_hook(self.packer.make_can_msg_safety('SCC11', 0, {})))
+          self.assertTrue(self.safety.safety_rx_hook(self.packer.make_can_msg_safety(
+            'SCC12', 0, {'COUNTER': self.counter % 16, 'MainMode_ACC': 1, 'ACCMode': 0})))
+          self.feed(lda=i == 8, speed=0 if case == 'idle' else 10)
+        self.assertEqual(self.request(1), 1)
+        send(0, True)
+        anchor = self.now - 10_000
+        angle = {'right': -1200, 'straight': 849}.get(case, 1200)
+        sas = angle.to_bytes(2, 'little', signed=True) + bytes([0, 0 if case == 'status' else 7, 0, 0])
+        self.safety.safety_rx_hook(common.make_msg(2 if case == 'wrong_bus' else 0, 0x2B0, dat=sas))
+        if case != 'lost_release':
+          self.safety.set_timer(anchor + (20_001 if case == 'stale' else 10_000))
+          send(1, False)
+          if case not in ('left', 'right'):
+            self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), 0)
+            continue
+          self.safety.set_timer(anchor + 20_000)
+          send(2, False)
+        self.safety.set_timer(anchor + 40_000)
+        self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), -1)
+        self.safety.set_timer(anchor + 40_001)
+        self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), 0)
+        self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_hdai_angle_cut_does_not_interleave_factory_lkas_or_renew_steering(self):
+    if self.release:
+      self.skipTest("Mixed Alpha Long requires the debug safety build")
+    from opendbc.car.hyundai.hyundaican import hyundai_checksum
+
+    def send(counter, active=False, pause=False):
+      data = bytearray(self.packer.make_can_msg('LKAS11', 0, {
+        'CR_Lkas_StrToqReq': 0, 'CF_Lkas_ActToi': active, 'CF_Lkas_ToiFlt': pause, 'CF_Lkas_MsgCount': counter,
+      })[1])
+      data[0] = hyundai_checksum(bytes(data[1:]))
+      self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x340, dat=bytes(data))))
+
+    for end in ('timeout', 'neutral', 'withdrawal', 'relay', 'third'):
+      with self.subTest(end=end):
+        self.reset()
+        self.warm()
+        self.feed(lda=True)
+        self.assertEqual(self.request(1), 1)
+        send(0, pause=True)
+        self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), 0)
+        send(1, active=True)
+        for counter in (2, 3):
+          self.feed(lda=True)
+          send(counter, pause=True)
+          self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), -1)
+          self.assertEqual(self.safety.safety_fwd_hook(2, 0x421), -1)
+        if end == 'timeout':
+          self.safety.set_timer(self.now + 3_000)
+          self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), -1)
+          self.safety.set_timer(self.now + 10_001)
+        elif end == 'third':
+          send(4, pause=True)
+        elif end == 'neutral':
+          send(4)
+        elif end == 'withdrawal':
+          self.request(0)
+        else:
+          self.safety.set_relay_malfunction(True)
+          self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+          self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), -1)
+          continue
+        self.assertEqual(self.safety.safety_fwd_hook(2, 0x340), 0)
 
   def test_mixed_crc_counter_and_accepted_forwarding(self):
     self.reset()

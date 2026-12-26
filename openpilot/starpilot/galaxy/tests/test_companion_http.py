@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from openpilot.common.test import require_value
 from openpilot.starpilot.galaxy.access import GalaxyAccessOwner
 from openpilot.starpilot.galaxy.companion import CompanionRegistry
 from openpilot.starpilot.galaxy.server import make_server
@@ -131,6 +132,44 @@ def test_bluetooth_runtime_tracks_upstream_restart_and_blocks_replay(companion_h
     assert proxy.handle({'id': 'replay', 'method': 'POST', 'path': path})['status'] == 501
 
 
+def test_runtime_reports_one_device_identity_across_restarts(tmp_path):
+  from openpilot.starpilot.galaxy.remote import RemotePairing
+
+  def runtime(instance):
+    access = GalaxyAccessOwner(tmp_path / 'access')
+    server = make_server(port=0, owner=access, companion=CompanionRegistry(tmp_path / 'settings', tmp_path / 'lease', tmp_path / 'status'),
+                         parked=Mock(return_value=True), starport_setup=Mock(**{'enabled.return_value': False}),
+                         remote_pairing=RemotePairing(tmp_path / 'galaxy'))
+    worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+    worker.start()
+    try:
+      with patch('openpilot.starpilot.galaxy.server.INSTANCE', instance):
+        results = []
+        for path in ('/data/runtime.json', '/api/companion/runtime'):
+          connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+          try:
+            connection.request('GET', path)
+            response = connection.getresponse()
+            assert response.status == 200
+            results.append(json.loads(response.read()))
+          finally:
+            connection.close()
+        assert results[0] == results[1]
+        return results[0]
+    finally:
+      server.shutdown()
+      worker.join(timeout=2)
+      server.server_close()
+
+  before, after = runtime('before-restart'), runtime('after-restart')
+  assert set(before) == {'schemaVersion', 'monitor', 'instance', 'device'}
+  assert (before['instance'], after['instance']) == ('before-restart', 'after-restart')
+  assert before['device'] == after['device'] and len(before['device']) == 32
+  assert not RemotePairing(tmp_path / 'galaxy').read()
+  (tmp_path / 'galaxy' / 'device-identity.json').write_text('corrupt')
+  assert set(runtime('unreadable')) == {'schemaVersion', 'monitor', 'instance'}
+
+
 def test_web_manifest_lists_verifiable_files_the_apps_accept(companion_http):
   import hashlib
   from openpilot.starpilot.galaxy.server import WEB
@@ -166,7 +205,7 @@ def test_phone_location_needs_local_session(tmp_path):
   aa = Mock()
   aa.enabled.return_value = False
   server = make_server(port=0, owner=access, companion=CompanionRegistry(tmp_path / 's', tmp_path / 'l', tmp_path / 't'),
-                       parked=Mock(return_value=True), starport_setup=aa, phone_location=phone)
+                       parked=(parked := Mock(return_value=True)), starport_setup=aa, phone_location=phone)
   worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
   worker.start()
   origin = f'http://127.0.0.1:{server.server_port}'
@@ -186,13 +225,18 @@ def test_phone_location_needs_local_session(tmp_path):
     with patch('openpilot.starpilot.galaxy.server.direct_local_connection', return_value=True):
       connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
       connection.request('GET', '/api/auth/session')
-      cookie = connection.getresponse().getheader('Set-Cookie').split(';', 1)[0]
+      cookie = require_value(connection.getresponse().getheader('Set-Cookie')).split(';', 1)[0]
       connection.close()
-      assert post(fix, cookie) == (200, {'ok': True})
+      assert post(fix, cookie) == (200, {'ok': True, 'driving': False})
       assert post({**fix, 'ageMs': 5000}, cookie) == (400, {'error': 'Location is too old'})
+      parked.return_value = False
+      assert post(fix, cookie) == (200, {'ok': True, 'driving': True})
+      # An unreadable drive state must keep the phone sharing.
+      parked.side_effect = RuntimeError('evidence unavailable')
+      assert post(fix, cookie) == (200, {'ok': True, 'driving': True})
     server.remote_transport = True
     assert post(fix, cookie)[0] == 403
-    assert phone.publish.call_count == 2
+    assert phone.publish.call_count == 4
   finally:
     server.shutdown()
     worker.join(timeout=2)
@@ -210,3 +254,27 @@ def test_bluetooth_ready_needs_a_session_and_reports_what_blocks_pairing(compani
   assert answer['schema'] == 1 and isinstance(answer['ready'], bool)
   assert answer['code'] in {'ready', 'starting', 'park_required', 'bluetooth_off', 'bluetooth_unavailable', 'bridge_starting'}
   assert answer['message']
+
+
+def test_phone_location_timing_requires_direct_local_session(companion_http):
+  request, _, server = companion_http
+  assert request('/api/companion/location')[0] == 401
+  with patch('openpilot.starpilot.galaxy.server.direct_local_connection', return_value=True):
+    cookie = request('/api/auth/session')[2]['Set-Cookie'].split(';', 1)[0]
+    status, body, headers = request('/api/companion/location', cookie=cookie)
+    value = json.loads(body)
+    assert status == 200 and value['ok'] and type(value['serverMonoTimeNs']) is int
+    assert 'no-store' in headers['Cache-Control']
+    # The phone polls this while its GPS rests to learn that a drive started.
+    assert value['driving'] is False
+    server.test_parked.return_value = False
+    assert json.loads(request('/api/companion/location', cookie=cookie)[1])['driving'] is True
+    server.test_parked.side_effect = RuntimeError('evidence unavailable')
+    assert json.loads(request('/api/companion/location', cookie=cookie)[1])['driving'] is True
+    server.test_parked.side_effect = None
+    server.test_parked.return_value = True
+  with patch('openpilot.starpilot.galaxy.server.direct_local_connection', return_value=False):
+    assert request('/api/companion/location', cookie=cookie)[0] in (401, 403)
+  server.remote_transport = True
+  with patch('openpilot.starpilot.galaxy.server.direct_local_connection', return_value=True):
+    assert request('/api/companion/location', cookie=cookie)[0] == 403

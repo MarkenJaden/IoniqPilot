@@ -23,6 +23,7 @@ SAMPLE_TTL_NS = 500_000_000
 TICK_SECONDS = 0.1
 BATTERY_WARNING_TENTHS = 2
 BATTERY_RECOVERED_TENTHS = 4
+BATTERY_MIN_TENTHS = 98  # Lower readings are desk power, not a car battery.
 BATTERY_HOLD_NS = 60_000_000_000
 BATTERY_CRITICAL_HOLD_NS = 10_000_000_000
 BATTERY_REPEAT_NS = 3600 * 1_000_000_000
@@ -204,7 +205,7 @@ class SentryRuntime:
 
   def _battery_warning(self, parked: bool, now_ns: int) -> None:
     voltage, cutoff = self.power
-    if not parked or voltage is None or cutoff is None:
+    if not parked or voltage is None or cutoff is None or voltage < BATTERY_MIN_TENTHS:
       self.battery_low_since = None
       return
     if voltage >= cutoff + BATTERY_RECOVERED_TENTHS:
@@ -241,17 +242,11 @@ def main() -> None:
   messages = messaging.SubMaster(["accelerometer", "deviceState", "pandaStates", "peripheralState"])
   store = EventStore()
   from openpilot.starpilot.galaxy.camera_request import request as prewarm_camera
-  from openpilot.starpilot.galaxy.camera_snapshot import CameraSnapshot, SnapshotDenied, SnapshotUnavailable
+  from openpilot.starpilot.galaxy.camera_snapshot import CameraSnapshot
+  from openpilot.starpilot.sentry_mode.capture import record_motion_event
   camera = CameraSnapshot()
   def record(kind, stamp, permitted):
-    try:
-      results = camera.capture_many(("wide", "cabin"), permitted=permitted, parked=True)
-    except SnapshotDenied:
-      raise
-    except SnapshotUnavailable:
-      results = {}
-    images = {name: body for name, body in results.items() if isinstance(body, bytes)}
-    return store.record(kind, stamp, permitted=permitted, images=images)
+    return record_motion_event(store, camera, kind, stamp, permitted)
   def battery(voltage, cutoff):
     if recent_battery_warning(store.snapshot()["events"], time.time_ns()):
       return

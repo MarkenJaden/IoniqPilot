@@ -53,6 +53,9 @@ CONFIGURABLE = {'enabled', 'token', 'gpsSource', 'mapProvider', 'routeProvider',
 KEEPS_ACTIVE = {'gpsSource', 'mapProvider', 'routeProvider', 'googleKey', 'turnSlowdownPercent'}
 GOOGLE_KEY_CHARS = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}')
+PHONE_TRIP = 'phone-route.trip'
+MAX_PHONE_ROUTE = 256 * 1024
+PHONE_ROUTE_END_M = 300.
 
 
 def valid_google_key(key: str) -> bool:
@@ -61,7 +64,7 @@ def valid_google_key(key: str) -> bool:
 
 def default_settings() -> dict:
   return {'version': 1, 'revision': '0', 'routingRevision': '0', 'enabled': False, 'token': '', 'destination': None, 'favorites': [], 'recents': [],
-          'gpsSource': 'backup', 'mapProvider': 'mapbox', 'routeProvider': 'mapbox', 'googleKey': '',
+          'gpsSource': 'backup', 'phoneNavigation': False, 'mapProvider': 'mapbox', 'routeProvider': 'mapbox', 'googleKey': '',
           'turnSlowdownPercent': DEFAULT_SLOWDOWN_PERCENT, **dict.fromkeys(ROUTE_AVOIDANCES, False)}
 
 
@@ -229,6 +232,8 @@ class NavigationOwner:
       for setting in ROUTE_AVOIDANCES:
         if type(value.setdefault(setting, False)) is not bool:
           raise ValueError
+      if type(value.setdefault('phoneNavigation', False)) is not bool:
+        raise ValueError
       if value.setdefault('gpsSource', 'backup') not in GPS_MODES:
         raise ValueError
       if value.setdefault('mapProvider', 'mapbox') not in MAP_PROVIDERS or value.setdefault('routeProvider', 'mapbox') not in MAP_PROVIDERS:
@@ -395,6 +400,9 @@ class NavigationOwner:
     result = {key: document[key] for key in ('enabled', 'destination', 'recents', 'revision', 'turnSlowdownPercent')}
     result.update({key: document[key] for key in ROUTE_AVOIDANCES})
     result['gpsSource'] = document['gpsSource']
+    result['phoneNavigation'] = document['phoneNavigation']
+    from openpilot.starpilot.navigation.phone import phone_navigation_status
+    result['phoneNavigationStatus'] = phone_navigation_status()
     from openpilot.starpilot.gps.phone import phone_gps_status
     result['phoneGps'] = phone_gps_status()
     # Home and Work lead, then places in the order they were saved.
@@ -418,6 +426,9 @@ class NavigationOwner:
     result['googlePlaces'] = {'usage': places_budget(self.google_root).snapshot(), 'suggestions': suggestions_budget(self.google_root).snapshot()}
     result['alternatives'] = [dict(row, geometry=rounded(row['geometry'])) for row in self.route_options(document['revision'])]
     result['selectedRoute'] = document.get('routeChoice', 0)
+    result['phoneRouteTripVersion'] = 1
+    result['phoneRouteTripOnroad'] = True
+    result['activeRouteSource'] = None if document['destination'] is None else 'iphone' if self.read_phone_trip(document) else 'comma'
     result.update(hasKey=bool(document['token']), status=status, instruction=None, route=[], isMetric=self._is_metric(), location=None,
                   network='unknown')
     if document['enabled'] and document['token']:
@@ -490,6 +501,76 @@ class NavigationOwner:
       value = {'revision': result['revision'], 'expires': time.monotonic() + ACTIVE_TTL, 'routes': rows}
       (self.transient_root / 'routes.cache').write_text(json.dumps(value, allow_nan=False))
     return self.snapshot()
+
+  def phone_trip(self, value, place, expected_revision: str, authorized) -> dict:
+    from openpilot.starpilot.navigation.route_engine import NavigationRoute, distance
+    if (not isinstance(value, dict) or set(value) != {'version', 'route'} or type(value['version']) is not int or
+        value['version'] != 1 or not isinstance(value['route'], dict)):
+      raise ValidationError('The iPhone route is invalid')
+    selected = destination(place)
+    route = NavigationRoute(value['route'])
+    if distance(route.points[-1], (selected['longitude'], selected['latitude'])) > PHONE_ROUTE_END_M:
+      raise ValidationError('The iPhone route does not reach the destination')
+    if len(json.dumps(value['route'], allow_nan=False, separators=(',', ':'))) > MAX_PHONE_ROUTE:
+      raise ValidationError('The iPhone route is too long')
+    current = self.read_routing()
+    if current['revision'] != expected_revision:
+      raise ConflictError('Navigation changed; refresh and try again')
+    same = current['destination'] is not None and current['destination']['id'] == selected['id']
+    self._change((lambda doc: None) if same else (lambda doc: self._navigate(doc, selected)),
+                 expected_revision, authorized, preserve_active=same)
+    trip = {'version': 1, 'trip': uuid.uuid4().hex, 'routingRevision': self.read_routing()['routingRevision'],
+            'destination': selected['id'], 'route': value['route']}
+    directory = self._temporary_directory()
+    name = '.trip-' + uuid.uuid4().hex
+    try:
+      fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+      with os.fdopen(fd, 'w') as out:
+        json.dump(trip, out, allow_nan=False, separators=(',', ':'))
+      os.replace(name, PHONE_TRIP, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+      try:
+        os.unlink(name, dir_fd=directory)
+      except FileNotFoundError:
+        pass
+      os.close(directory)
+    return self.snapshot()
+
+  def read_phone_trip(self, routing) -> tuple[str, dict] | None:
+    if routing['destination'] is None:
+      return None
+    try:
+      with (self.transient_root / PHONE_TRIP).open('rb') as source:
+        info = os.fstat(source.fileno())
+        key = (info.st_ino, info.st_mtime_ns, info.st_size)
+        cached = getattr(self, '_trip_cache', None)
+        if cached is None or cached[0] != key:
+          if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            return None
+          raw = source.read(MAX_PHONE_ROUTE + 4097)
+          value = json.loads(raw)
+          if (len(raw) > MAX_PHONE_ROUTE + 4096 or not isinstance(value, dict) or
+              set(value) != {'version', 'trip', 'routingRevision', 'destination', 'route'} or value['version'] != 1 or
+              not all(isinstance(value[field], str) for field in ('trip', 'routingRevision', 'destination')) or
+              not isinstance(value['route'], dict)):
+            return None
+          cached = self._trip_cache = (key, value)
+    except (OSError, ValueError):
+      return None
+    value = cached[1]
+    if value['routingRevision'] != routing['routingRevision'] or value['destination'] != routing['destination']['id']:
+      return None
+    return value['trip'], value['route']
+
+  def drop_phone_trip(self, trip: str | None) -> None:
+    path = self.transient_root / PHONE_TRIP
+    try:
+      with path.open('rb') as source:
+        value = json.loads(source.read(MAX_PHONE_ROUTE + 4097))
+      if isinstance(value, dict) and value.get('trip') == trip:
+        path.unlink()
+    except (OSError, ValueError):
+      pass
 
   def map_tile(self, z: int, x: int, y: int, theme: str = 'light', *, provider: str = 'mapbox') -> bytes:
     if theme not in MAP_STYLES or provider not in ('mapbox', 'google'):
@@ -578,7 +659,7 @@ class NavigationOwner:
         self._tile_bytes -= len(tile)
 
   def configure(self, patch: dict, expected_revision: str, authorized) -> dict:
-    if not isinstance(patch, dict) or not patch or set(patch) - (CONFIGURABLE | ROUTE_AVOIDANCES.keys()):
+    if not isinstance(patch, dict) or not patch or set(patch) - (CONFIGURABLE | {'phoneNavigation'} | ROUTE_AVOIDANCES.keys()):
       raise ValidationError('Unknown navigation setting')
     if 'mapProvider' in patch and patch['mapProvider'] not in MAP_PROVIDERS:
       raise ValidationError('Choose a map style')
@@ -588,6 +669,8 @@ class NavigationOwner:
       raise ValidationError('Enter a valid Google Maps API key')
     if 'gpsSource' in patch and patch['gpsSource'] not in GPS_MODES:
       raise ValidationError('Choose a GPS source')
+    if 'phoneNavigation' in patch and type(patch['phoneNavigation']) is not bool:
+      raise ValidationError('Phone navigation must be on or off')
     if 'enabled' in patch and type(patch['enabled']) is not bool:
       raise ValidationError('Navigation enabled must be on or off')
     if 'turnSlowdownPercent' in patch and not valid_slowdown_percent(patch['turnSlowdownPercent']):
@@ -603,7 +686,7 @@ class NavigationOwner:
       if any(key in patch and patch[key] != value[key] for key in ROUTE_AVOIDANCES):
         value['routeChoice'] = 0
       value.update(patch)
-    result = self._change(update, expected_revision, authorized, preserve_active=set(patch) <= ROUTE_AVOIDANCES.keys() | KEEPS_ACTIVE)
+    result = self._change(update, expected_revision, authorized, preserve_active=set(patch) <= ROUTE_AVOIDANCES.keys() | KEEPS_ACTIVE | {'phoneNavigation'})
     if 'token' in patch:
       with self._tile_lock:
         self._tiles.clear()
@@ -919,12 +1002,12 @@ class NavigationOwner:
         results.append({'id':identity, 'name':name.strip(), 'description':description, 'searchId':search_id, 'temporary':True})
     return results
 
-  def _retrieve(self, identity, search_id, caller, expected_revision, authorized) -> dict:
+  def _retrieve(self, identity, search_id, caller, expected_revision, authorized, keep=False) -> dict:
     """Temporary coordinates for the selected route."""
     if not isinstance(identity, str) or not isinstance(search_id, str):
       raise ValidationError('Choose a place from search results')
     with self._lock:
-      entry = self._searches.pop((caller, search_id), None)
+      entry = (self._searches.get if keep else self._searches.pop)((caller, search_id), None)
     current = self.read()
     if (entry is None or entry['expires'] <= time.monotonic() or identity not in entry['ids'] or
         current['revision'] != expected_revision or entry['revision'] != expected_revision or
@@ -958,7 +1041,14 @@ class NavigationOwner:
     return self._change(lambda doc: doc.update(destination=None, routeChoice=0), expected_revision, authorized, active_destination=selected)
 
   def favorite_place(self, identity, search_id, caller, expected_revision, authorized, label=None):
-    raise ValidationError('Search suggestions can be used for a route but cannot be saved; search for an address instead')
+    self._validate_favorite_label(label)
+    selected = self._retrieve(identity, search_id, caller, expected_revision, authorized, keep=True)
+    result = self._save_favorite(selected, expected_revision, authorized, label)
+    with self._lock:
+      entry = self._searches.get((caller, search_id))
+      if entry is not None and entry['revision'] == expected_revision:
+        entry['revision'] = result['revision']
+    return result
 
   @staticmethod
   def _navigate(doc, selected):
@@ -992,13 +1082,22 @@ class NavigationOwner:
       self._searches.clear()
     return self._change(lambda doc: doc.update(destination=None, routeChoice=0), expected_revision, authorized)
 
+  def select_favorite(self, identity: str, expected_revision: str, authorized) -> dict:
+    def update(doc):
+      if not doc['enabled'] or not doc['token']:
+        raise ValidationError('Enable navigation before starting a route')
+      selected = next((place for place in doc['favorites'] if place['id'] == identity), None)
+      if selected is None:
+        raise ValidationError('Choose a saved place')
+      self._navigate(doc, destination(selected))
+    return self._change(update, expected_revision, authorized)
+
   def favorite(self, value: dict, expected_revision: str, authorized, label=None) -> dict:
     self._validate_favorite_label(label)
-    if isinstance(value, dict) and value.get('temporary'):
-      raise ValidationError('This place can be used for a route but cannot be saved')
-    selected = destination(value)
+    return self._save_favorite(destination(value), expected_revision, authorized, label)
+
+  def _save_favorite(self, selected, expected_revision, authorized, label):
     def update(doc):
-      self._reject_temporary_promotion(doc, selected)
       self._add_favorite(doc, selected)
       if label is not None:
         self._label_favorite(doc, selected['id'], label)

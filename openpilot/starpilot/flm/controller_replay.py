@@ -134,6 +134,8 @@ def capture_snapshot(controller, vm=None):
     _tree(values, 'tune.' + name, getattr(controller.torque_params, name))
   _object(values, 'pid', controller.pid)
   _tree(values, 'controller.lat_accel_request_buffer', controller.lat_accel_request_buffer)
+  if controller.mqb_speed_history is not None:
+    _tree(values, 'controller.mqb_speed_history', controller.mqb_speed_history)
   _object(values, 'controller.jerk_filter', controller.jerk_filter)
   if policy is not None:
     _object(values, 'policy', policy, ignored=('parent', 'surface', 'surface_math'))
@@ -213,7 +215,7 @@ def restore_snapshot(controller, vm, snapshot):
     setattr(obj, name, _decode(values, path, old))
 
 
-def frame_input(cs, vm, params, *, active, safety_limited, desired_curvature, curvature_limited, lat_delay):
+def frame_input(cs, vm, params, *, active, safety_limited, desired_curvature, curvature_limited, lat_delay, capture_turn_signals=False):
   values = [(name, _numeric(getattr(cs, name))) for name in _CS_FIELDS]
   values += [
     ('gearShifter', float(cs.gearShifter.raw if hasattr(cs.gearShifter, 'raw') else int(cs.gearShifter))),
@@ -226,6 +228,10 @@ def frame_input(cs, vm, params, *, active, safety_limited, desired_curvature, cu
     ('lat_delay', _numeric(lat_delay)),
   ]
   values += [('vm.' + name, _numeric(getattr(vm, name))) for name in _VM_FIELDS]
+  if getattr(cs, 'brakePressed', False):
+    values.append(('brakePressed', 1.))
+  if capture_turn_signals:
+    values.extend((('leftBlinker', bool(cs.leftBlinker)), ('rightBlinker', bool(cs.rightBlinker))))
   if len(values) > MAX_FRAME_VALUES:
     raise ValueError('frame primitive budget')
   return tuple(values)
@@ -436,6 +442,9 @@ def _car_state(values, *, first_segment_words=None):
   for name in _CS_FIELDS:
     setattr(cs, name, bool(values[name]) if name in ('steeringPressed', 'standstill', 'steerFaultTemporary', 'steerFaultPermanent') else values[name])
   cs.gearShifter = int(values['gearShifter'])
+  cs.brakePressed = bool(values.get('brakePressed', False))
+  cs.leftBlinker = bool(values.get('leftBlinker', False))
+  cs.rightBlinker = bool(values.get('rightBlinker', False))
   return cs
 
 
@@ -505,6 +514,8 @@ def _run(
 
     effect_source = effect_trial if isinstance(effect_trial, EffectReplaySource) else EffectReplaySource(effect_trial)
     effect_source.begin_frame(int(values['control_frame']))
+  if getattr(controller, 'chronos_response', None) is not None:
+    controller.ch3_active = bool(values.get('ch3_active', False))
   controller.automatic_flm_effects = effect_source
   from contextlib import ExitStack
 
@@ -1721,7 +1732,7 @@ def factory_from_snapshot(data):
     from openpilot.starpilot.flm.runtime_adapter_registry import baseline_values, baseline_revision, selected_descriptor, selected_identity
 
     controller, _ = factory.create()
-    descriptor = selected_descriptor(factory.cp, factory.interface_class(factory.cp), controller)
+    descriptor = selected_descriptor(factory.cp, factory.interface_class(factory.cp), controller, expected_baseline=values['baseline_revision'])
     revision = baseline_revision(descriptor, baseline_values(controller))
     if (
       descriptor is None

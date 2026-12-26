@@ -12,7 +12,7 @@ from openpilot.starpilot.galaxy.device_settings import (CALIBRATION_RESET, DRIVE
                                                           STARPORT_EXPERIMENTS_KEY,
                                                           STARPORT_HEVC_KEY, STARPORT_KEYFRAME_TEST_KEY,
                                                           STARPORT_TALL_HEVC_KEY, STARPORT_UNACKED_VIDEO_KEY, STARPORT_PATIENT_TCP_KEY,
-                                                          STARPORT_WIRED_HANDSFREE_KEY,
+                                                          STARPORT_WIRED_HANDSFREE_KEY, STARPORT_USB_PHONE_KEY,
                                                           STARPORT_WIFI_KEY, DeviceSettingsOwner)
 from openpilot.starpilot.galaxy.settings import AuthorityContext, ContextSource, SettingsChanged, SettingsGateway, PAGES
 from openpilot.starpilot.longitudinal.voacc import KEY, selected
@@ -47,6 +47,7 @@ class FakeStarPort:
   def __init__(self, enabled=False, running=True):
     self.enabled, self.running, self.hevc = enabled, running, False
     self.keyframe_test = self.tall_hevc = self.unacked_video = self.patient_tcp = self.wired_handsfree = False
+    self.usb_phone = False
     self.experiments, self.rules = False, []
 
   def call(self, command, **payload):
@@ -70,6 +71,9 @@ class FakeStarPort:
     if command == "set_wired_handsfree":
       self.wired_handsfree = payload["enabled"]
       return {"ok": True}
+    if command == "set_usb_phone":
+      self.usb_phone = payload["enabled"]
+      return {"ok": True}
     if command == "set_unacked_video":
       self.unacked_video = payload["enabled"]
       return {"ok": True}
@@ -81,7 +85,7 @@ class FakeStarPort:
       return {"ok": True, "changed": True}
     return {"ok": True, "status": {"dedicated_wifi_interface": self.enabled, "allow_hevc": self.hevc, "keyframe_test": self.keyframe_test,
                                    "tall_hevc": self.tall_hevc, "unacked_video": self.unacked_video, "patient_tcp": self.patient_tcp,
-                                   "wired_handsfree": self.wired_handsfree,
+                                   "wired_handsfree": self.wired_handsfree, "usb_phone": self.usb_phone,
                                    "head_unit_experiments": self.experiments, "head_unit_experiment_rules": self.rules}}
 
 
@@ -100,7 +104,7 @@ class DeviceSettingsTest(unittest.TestCase):
     service = SimpleNamespace(call=Mock(side_effect=RuntimeError("off")))
     owner = DeviceSettingsOwner(self.params, lambda: self.parked, starport=lambda: service)
     self.assertEqual([row.key for row in owner.snapshot("developer").rows],
-                     [KEY, HOLD_KEY, DRIVER_MONITORING_RESET, CALIBRATION_RESET])
+                     [KEY, HOLD_KEY, "SafeMode", DRIVER_MONITORING_RESET, CALIBRATION_RESET])
     self.assertNotIn("resets", PAGES)
     service.call.assert_not_called()
     self.assertEqual(owner.snapshot("starport_options").rows, ())
@@ -240,6 +244,41 @@ class DeviceSettingsTest(unittest.TestCase):
         self.assertEqual(Path(self.params.get_param_path(key)).read_bytes(), b"0")
     self.assertEqual([row["label"] for row in gateway.page("developer", token, generation)["rows"]].count("Speed display adjustment"), 1)
 
+  def test_safe_mode_requires_parked_confirmation(self):
+    context = SimpleNamespace(value=AuthorityContext(True, None, None))
+    context.sample = lambda: context.value
+    gateway = SettingsGateway(self.params, cast(ContextSource, context))
+    self.addCleanup(gateway.close)
+    session = ("session", b"generation")
+    path = Path(self.params.get_param_path("SafeMode"))
+
+    def preview():
+      page = gateway.page("developer", *session)
+      index, row = next((i, row) for i, row in enumerate(page["rows"]) if row["id"] == "SafeMode")
+      self.assertEqual(row["level"], "advanced")
+      self.assertTrue(row["confirm"])
+      self.assertFalse(row["resetAvailable"])
+      with self.assertRaises(SettingsChanged):
+        gateway.preview(page["view"], index, 0, *session, value="On")
+      return gateway.preview(page["view"], index, 0, *session)
+
+    intent = preview()
+    self.assertIn("factory cruise", intent["question"])
+    self.assertFalse(path.exists())
+    context.value = replace(context.value, parked=False)
+    with self.assertRaises(SettingsChanged):
+      gateway.confirm(intent["intent"], *session)
+    context.value = replace(context.value, parked=True)
+    self.assertTrue(gateway.confirm(preview()["intent"], *session))
+    self.assertEqual(path.read_bytes(), b"1")
+    self.assertTrue(gateway.confirm(preview()["intent"], *session))
+    self.assertEqual(path.read_bytes(), b"0")
+    intent = preview()
+    path.write_bytes(b"invalid")
+    self.assertFalse(gateway.confirm(intent["intent"], *session))
+    self.assertEqual(path.read_bytes(), b"invalid")
+    self.assertFalse(next(row for row in self.owner.snapshot("developer").rows if row.key == "SafeMode").available)
+
   def test_starport_stay_on_wifi_toggle(self):
     self.assertNotIn(STARPORT_WIFI_KEY, [row.key for row in self.owner.snapshot("starport_options").rows])
     service = FakeStarPort()
@@ -281,7 +320,7 @@ class DeviceSettingsTest(unittest.TestCase):
     owner = DeviceSettingsOwner(self.params, lambda: self.parked, starport=lambda: service)
     rows = owner.snapshot("starport_options").rows
     keys = [row.key for row in rows]
-    self.assertEqual(keys[0], STARPORT_WIFI_KEY)
+    self.assertEqual(keys[0], STARPORT_EXPERIMENTS_KEY)
     self.assertNotIn("StarPortNewSetup", keys)
 
   def test_allow_h265_toggle_defaults_off_and_follows_the_daemon(self):
@@ -290,7 +329,7 @@ class DeviceSettingsTest(unittest.TestCase):
     rows = owner.snapshot("starport_options").rows
     keys = [row.key for row in rows]
     self.assertEqual(keys[:keys.index(STARPORT_HEVC_KEY) + 1],
-                     [STARPORT_WIFI_KEY, STARPORT_HEVC_KEY])
+                     [STARPORT_EXPERIMENTS_KEY, STARPORT_WIFI_KEY, "heading:starport_polestar", STARPORT_HEVC_KEY])
     row = rows[keys.index(STARPORT_HEVC_KEY)]
     self.assertEqual((row.value, row.default_value, row.available), ("Off", "Off", True))
     self.assertTrue(owner.apply(FeatureSettingsRequest(STARPORT_HEVC_KEY, row.source, "On")))
@@ -307,7 +346,7 @@ class DeviceSettingsTest(unittest.TestCase):
     owner = DeviceSettingsOwner(self.params, lambda: self.parked, starport=lambda: service)
     rows = owner.snapshot("starport_options").rows
     keys = [row.key for row in rows]
-    self.assertEqual(keys.index(STARPORT_KEYFRAME_TEST_KEY), keys.index(STARPORT_HEVC_KEY) + 1)
+    self.assertEqual(keys.index(STARPORT_KEYFRAME_TEST_KEY), keys.index(STARPORT_TALL_HEVC_KEY) + 1)
     row = rows[keys.index(STARPORT_KEYFRAME_TEST_KEY)]
     self.assertEqual((row.value, row.default_value, row.available), ("Off", "Off", True))
     self.assertTrue(owner.apply(FeatureSettingsRequest(STARPORT_KEYFRAME_TEST_KEY, row.source, "On")))
@@ -323,7 +362,7 @@ class DeviceSettingsTest(unittest.TestCase):
     owner = DeviceSettingsOwner(self.params, lambda: self.parked, starport=lambda: service)
     rows = owner.snapshot("starport_options").rows
     keys = [row.key for row in rows]
-    self.assertEqual(keys.index(STARPORT_TALL_HEVC_KEY), keys.index(STARPORT_KEYFRAME_TEST_KEY) + 1)
+    self.assertEqual(keys.index(STARPORT_TALL_HEVC_KEY), keys.index(STARPORT_HEVC_KEY) + 1)
     row = rows[keys.index(STARPORT_TALL_HEVC_KEY)]
     self.assertEqual((row.value, row.default_value, row.available), ("Off", "Off", True))
     self.assertTrue(owner.apply(FeatureSettingsRequest(STARPORT_TALL_HEVC_KEY, row.source, "On")))
@@ -364,6 +403,21 @@ class DeviceSettingsTest(unittest.TestCase):
     self.assertTrue(service.wired_handsfree)
     self.assertFalse(service.unacked_video or service.experiments)
 
+  def test_usb_phone_defaults_off_and_follows_the_daemon(self):
+    service = FakeStarPort()
+    owner = DeviceSettingsOwner(self.params, lambda: self.parked, starport=lambda: service)
+    rows = owner.snapshot("starport_options").rows
+    keys = [row.key for row in rows]
+    self.assertEqual(keys.index(STARPORT_USB_PHONE_KEY), keys.index(STARPORT_WIRED_HANDSFREE_KEY) + 1)
+    row = rows[keys.index(STARPORT_USB_PHONE_KEY)]
+    self.assertEqual((row.label, row.value, row.default_value, row.available), ("Present as a phone over USB", "Off", "Off", True))
+    self.assertTrue(owner.apply(FeatureSettingsRequest(STARPORT_USB_PHONE_KEY, row.source, "On")))
+    self.assertTrue(service.usb_phone)
+    self.assertFalse(service.wired_handsfree or service.experiments)
+    self.assertFalse(owner.apply(FeatureSettingsRequest(STARPORT_USB_PHONE_KEY, row.source, "Off")))  # stale view
+    self.parked = False
+    self.assertFalse(owner.apply(FeatureSettingsRequest(STARPORT_USB_PHONE_KEY, b"1", "Off")))
+
   def test_try_experimental_fixes_defaults_off_and_is_the_only_master_switch(self):
     service = FakeStarPort()
     owner = DeviceSettingsOwner(self.params, lambda: self.parked, starport=lambda: service)
@@ -382,13 +436,17 @@ class DeviceSettingsTest(unittest.TestCase):
     keys = [row.key for row in owner.snapshot("starport_options").rows]
     self.assertIn(STARPORT_EXPERIMENTS_KEY, keys)
     self.assertFalse([key for key in keys if key.startswith(STARPORT_EXPERIMENT_PREFIX)])
-    self.assertNotIn("heading:starport_experiments", keys)
+    self.assertNotIn("heading:starport_experiments_gm", keys)
     self.assertTrue(owner.apply(FeatureSettingsRequest(STARPORT_EXPERIMENTS_KEY, b"0", "On")))
     rows = owner.snapshot("starport_options").rows
     keys = [row.key for row in rows]
-    self.assertEqual(keys[keys.index(STARPORT_EXPERIMENTS_KEY) + 1:],
-                     [STARPORT_EXPERIMENT_PREFIX + "gm_mychevrolet_w28e", STARPORT_EXPERIMENT_PREFIX + "polestar_ps2_aar_301433653",
-                      STARPORT_EXPERIMENT_PREFIX + "phone_ping"])
+    self.assertEqual(keys, [STARPORT_EXPERIMENTS_KEY, STARPORT_WIFI_KEY,
+                            "heading:starport_experiments_gm", STARPORT_EXPERIMENT_PREFIX + "gm_mychevrolet_w28e",
+                            STARPORT_EXPERIMENT_PREFIX + "gm_wireless_pairing",
+                            "heading:starport_experiments_ford", STARPORT_EXPERIMENT_PREFIX + "ford_wireless_pairing",
+                            "heading:starport_polestar", STARPORT_HEVC_KEY, STARPORT_TALL_HEVC_KEY, STARPORT_KEYFRAME_TEST_KEY,
+                            STARPORT_UNACKED_VIDEO_KEY, "heading:starport_usb", STARPORT_WIRED_HANDSFREE_KEY, STARPORT_USB_PHONE_KEY,
+                            "heading:starport_adapter", STARPORT_PATIENT_TCP_KEY, STARPORT_EXPERIMENT_PREFIX + "phone_ping"])
     rule_key = STARPORT_EXPERIMENT_PREFIX + "gm_mychevrolet_w28e"
     row = rows[keys.index(rule_key)]
     self.assertEqual((row.value, row.default_value, row.available), ("Off", "Off", True))

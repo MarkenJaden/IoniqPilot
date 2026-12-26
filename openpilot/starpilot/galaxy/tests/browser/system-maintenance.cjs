@@ -9,7 +9,7 @@ const assert = require('node:assert/strict')
     const parked = true
     page.on('pageerror', error => errors.push(error.message))
     await page.route('**/maintenance-test', route => route.fulfill({contentType:'text/html',body:
-      '<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="css/galaxy.css"><link rel="stylesheet" href="css/setup.css"><link rel="stylesheet" href="css/settings.css"><main class="gx-content"><div id="test"></div></main>'}))
+      '<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="vendor/bootstrap-icons/bootstrap-icons.min.css"><link rel="stylesheet" href="css/galaxy.css"><main class="gx-content"><div id="test"></div></main>'}))
     await page.route('**/api/**', route => {
       const path = new URL(route.request().url()).pathname
       if (route.request().method() === 'POST') mutations.push({path,body:route.request().postDataJSON()})
@@ -76,7 +76,7 @@ const assert = require('node:assert/strict')
     const deletion = mutations.find(item=>item.path.endsWith('/recordings/action'))
     assert.deepEqual(deletion.body,{action:'delete-all',confirmed:true,includePreserved:true})
     await page.setViewportSize({width:320,height:850})
-    const saveMe = card.getByRole('button',{name:'Save Me',exact:true})
+    const saveMe = card.getByRole('button',{name:'Erase StarPilot data',exact:true})
     assert(await saveMe.evaluate(button=>button.classList.contains('gx-btn--danger')))
     await saveMe.click()
     const dialog = page.getByRole('alertdialog',{name:'Erase StarPilot data?'})
@@ -93,7 +93,7 @@ const assert = require('node:assert/strict')
     assert.equal(await input.inputValue(),'')
     await input.fill('ERASE STARPILOT DATA')
     await submit.click()
-    await page.getByText(/Save Me requested/).waitFor()
+    await page.getByText(/Erase requested/).waitFor()
     assert.deepEqual(mutations.filter(item=>item.path.endsWith('/software/action')).map(item=>item.body),
                      [{action:'save-me',confirmation:'ERASE STARPILOT DATA'}])
     assert.deepEqual(errors,[])

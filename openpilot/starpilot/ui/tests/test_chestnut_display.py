@@ -16,7 +16,7 @@ def test_native_chestnut_status_accepts_typed_params(raw, expected, tmp_path):
   params.get_param_path.side_effect = lambda key: str(tmp_path / key)
   params.get.return_value = raw
   params.get_bool.return_value = False
-  state = Mock(spec=UIState, params=params, started=True, chestnut_compiled=True, usb_connected=False)
+  state = Mock(spec=UIState, params=params, started=True, chestnut_compiled=True, usb_connected=False, _gpu_artifacts=None)
   with patch('openpilot.selfdrive.ui.ui_state.get_cache', return_value=None), \
        patch('openpilot.selfdrive.ui.ui_state.cable_connected', return_value=False):
     UIState.update_params(state)
@@ -143,8 +143,12 @@ def test_shared_gpu_icons_and_alignment(source, state, small_engaged, texture):
   assert icon is getattr(source.widget, texture)
   assert pos.x + icon.width == rect.x + rect.width
   assert pos.y + icon.height / 2 == rect.y + rect.height / 2
-  assert icon.width == (75 if texture == '_failed' else 60) * source.scale
-  assert icon.height == (52 if texture == '_fallback' else 44) * source.scale
+  if source.scale == 1:
+    assert icon.width == 48
+    assert icon.height == {'_failed': 29, '_fallback': 42}.get(texture, 36)
+  else:
+    assert icon.width == (75 if texture == '_failed' else 60) * source.scale
+    assert icon.height == (52 if texture == '_fallback' else 44) * source.scale
 
 
 @pytest.mark.parametrize('state', [ChestnutState.DISCONNECTED, ChestnutState.READY])

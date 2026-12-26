@@ -2,8 +2,9 @@ from openpilot.starpilot.speed_limits import preferences as slc_prefs
 from openpilot.starpilot.speed_limits.runtime_settings import (
   ADVANCE_BYTES, ADVANCE_KEYS, ADVANCE_SECONDS, CONFIRMATION_BYTES, CONFIRMATION_CHOICES,
   PEDAL_OVERRIDE_BYTES, PEDAL_OVERRIDE_CHOICES, PEDAL_OVERRIDE_KEY, PedalOverride,
+  VISION_MINIMUM_BYTES, VISION_MINIMUM_KEY, VISION_MINIMUM_MPH,
 )
-from openpilot.starpilot.ui.feature_settings_state import FeatureRow
+from openpilot.starpilot.ui.feature_settings_state import FeatureRow, SettingLevel
 
 SLC_ADVANCE_CHOICES = ('Off', *(f'{seconds} s' for seconds in ADVANCE_SECONDS[1:]))
 SLC_PREF_PREFIX = 'slc_pref:'
@@ -33,6 +34,17 @@ _RESUME_MODE_LABELS = {
 }
 _ADV_DISTANCES = (0, 50, 100, 150, 200, 250, 300, 400, 500)
 _ADV_DECELS = (0.8, 1.0, 1.2, 1.5, 2.0, 2.5)
+
+VISION_MINIMUM_CHOICES = ('Off', *(f'{mph} mph' for mph in VISION_MINIMUM_MPH[1:]))
+
+
+def vision_minimum_row(read_value, *, allowed):
+  _, raw, readable = read_value(VISION_MINIMUM_KEY)
+  valid = readable and raw in (None, *VISION_MINIMUM_BYTES)
+  value = VISION_MINIMUM_CHOICES[VISION_MINIMUM_BYTES.index(raw or b'0')] if valid else 'Invalid'
+  return FeatureRow(VISION_MINIMUM_KEY, 'Ignore vision limits below', value, raw, VISION_MINIMUM_CHOICES,
+    available=allowed and readable, default_value='Off', level=SettingLevel.ADVANCED, repair_value='' if valid else 'Off',
+    reason='SLC skips camera limits below this speed, including real signs. Map and dashboard limits are unchanged.')
 
 
 def preference_rows(*, allowed: bool, preferences_allowed: bool) -> list[FeatureRow]:

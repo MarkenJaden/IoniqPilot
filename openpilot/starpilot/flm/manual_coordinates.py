@@ -143,11 +143,11 @@ class ManualEffects:
   def compatible(self, cp, ci, controller, params=None):
     if not self.profile.compatibility:
       return True
-    from openpilot.starpilot.flm.runtime_adapter_registry import compatibility_for, digest
+    from openpilot.starpilot.flm.runtime_adapter_registry import digest
     try:
       if params is None:
         return False
-      value = dict(compatibility_for(cp, ci, controller), settings_sha256=baseline_settings(cp, params))
+      value = saved_compatibility(cp, ci, controller, params, self.profile.compatibility)
       return self.profile.compatibility == digest(value)
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
       return False
@@ -182,7 +182,7 @@ def load(cp, controller, params=None):
   try:
     profile = parse_document(raw).get(str(cp.carFingerprint))
     manual = None if profile is None else profile.manual_coordinates
-    if manual is None or not any(v for _, v in manual.values):
+    if profile is None or manual is None or not any(v for _, v in manual.values):
       return None, 'not_configured'
     tune = cp.lateralTuning.torque
     if (profile.basis != (float(tune.latAccelFactor), float(tune.latAccelOffset), float(tune.friction))
@@ -210,3 +210,14 @@ def selected_manual(cp, params):
   if status not in ('configured', 'not_configured'):
     raise ValueError('Manual coordinate settings require review: ' + status)
   return None if owner is None else owner.profile
+
+
+def saved_compatibility(cp, ci, controller, params, expected):
+  from openpilot.starpilot.flm.runtime_adapter_registry import compatibility_for, digest
+  settings = baseline_settings(cp, params)
+  value = dict(compatibility_for(cp, ci, controller), settings_sha256=settings)
+  if expected and cp.brand == 'gm' and digest(value) != expected:
+    alternate = dict(compatibility_for(cp, ci, controller, optimized_gm=True), settings_sha256=settings)
+    if digest(alternate) == expected:
+      return alternate
+  return value

@@ -7,12 +7,12 @@ import time
 import uuid
 
 from openpilot.starpilot.navigation.owner import ConflictError, NavigationOwner, ValidationError, ROUTE_AVOIDANCES
-from openpilot.starpilot.navigation.route_engine import SLOW_MPS, MapboxRouteEngine, distance
+from openpilot.starpilot.navigation.route_engine import SLOW_MPS, MapboxRouteEngine, NavigationRoute, distance
 from openpilot.starpilot.navigation.google_routes import (
   GoogleRouteEngine, GoogleRoutesFailed, essentials_budget, route_budget, write_route_status,
 )
 
-from openpilot.starpilot.gps.phone import read_phone_gps
+from openpilot.starpilot.gps.phone import phone_gps_status, read_phone_gps
 from openpilot.starpilot.gps.source import GPS_MAX_AGE_NS, GPS_SERVICES, bearing, select_location
 
 ARRIVED_NS = 5_000_000_000      # stopped at the destination this long shows "You have arrived"
@@ -32,6 +32,9 @@ UNJOINED_REROUTE_M = 300.       # before joining, only this far from where the r
 
 def location(sm, now_ns: int, phone_fix=None):
   fix = select_location(sm, now_ns, phone_fix=phone_fix)
+  if fix is not None and now_ns > fix[0] + GPS_MAX_AGE_NS:
+    # A phone fix held past the route's control age; a fresh comma or car fix keeps progress moving.
+    fix = select_location(sm, now_ns, mode="comma") or fix
   if fix is None:
     return None
   stamp, gps = fix
@@ -73,6 +76,9 @@ class RouteRuntime:
     self.drive_off_since = 0
     self.drive_start_pending = False
     self.parked_revision = None
+    self.phone_trip = None
+    self.phone_route = None
+    self.phone_dropped = False
 
   def update(self, now_ns: int, position, drive_id: int) -> dict:
     if position is not None:
@@ -102,6 +108,8 @@ class RouteRuntime:
       self.fetch_key = None
       self.preview_only = False
       self.retry_after = self.off_route_since = self.arrived_since = 0
+      self.phone_trip = self.phone_route = None
+      self.phone_dropped = False
     # A saved origin can draw a preview, but a fresh fix must calculate its own route.
     if position is not None and self.preview_only:
       self.route, self.routes = None, []
@@ -125,7 +133,11 @@ class RouteRuntime:
         if self.routes:
           self.owner.record_routes(settings['revision'], self.routes)
         self.retry_after = now_ns + 30_000_000_000 if route is None else 0
+        if route is not None:
+          self.phone_dropped = False
       self.future = None
+    if base_status == 'waitingForLocation':
+      self._adopt_phone_trip(settings)
     if self.routes:
       if getattr(self, 'routes_revision', None) != settings['revision']:
         self.owner.record_routes(settings['revision'], self.routes)
@@ -137,13 +149,14 @@ class RouteRuntime:
       self.route = selected_route
     if base_status != 'waitingForLocation':
       return result
+    unavailable = self.retry_after > now_ns or self.phone_dropped
     if position is None:
       if self.route is not None:
         result['route'] = self.route.preview()
       else:
         saved = self.owner.position_store.read()
         if saved is not None:
-          result['status'] = 'routeUnavailable' if self.retry_after > now_ns else 'routing'
+          result['status'] = 'routeUnavailable' if unavailable else 'routing'
           if self.future is None and now_ns >= self.retry_after:
             self.preview_only = True
             self.fetch_key = self.key
@@ -153,7 +166,7 @@ class RouteRuntime:
     stamp, coordinates, speed, bearing = position
     result['locationMonoTime'] = stamp
     if self.route is None:
-      result['status'] = 'routeUnavailable' if self.retry_after > now_ns else 'routing'
+      result['status'] = 'routeUnavailable' if unavailable else 'routing'
       if self.future is None and now_ns >= self.retry_after:
         self.fetch_key = self.key
         moving = speed is not None and speed >= MOVING_MPS
@@ -162,16 +175,21 @@ class RouteRuntime:
       return result
     progress = self.route.progress(coordinates, speed, bearing)
     fresh = now_ns <= stamp + GPS_MAX_AGE_NS
-    off_route = fresh and progress.off_route and self._may_reroute(coordinates, progress, selected)
+    may_reroute = self._may_reroute(coordinates, progress, selected)
+    off_route = fresh and progress.off_route and may_reroute
     self.off_route_since = (self.off_route_since or now_ns) if off_route else 0
     arriving = progress.arrived or (speed is not None and speed < 2 and
                                     distance(coordinates, (selected['longitude'], selected['latitude'])) < STOPPED_RADIUS_M)
     self.arrived_since = (self.arrived_since or now_ns) if fresh and arriving else 0
     hold = SLOW_OFF_ROUTE_NS if speed is None or speed < SLOW_MPS else OFF_ROUTE_NS
     if self.off_route_since and now_ns - self.off_route_since >= hold:
+      if self.route is self.phone_route:
+        self.owner.drop_phone_trip(self.phone_trip)
+        self.phone_route = None
+        self.phone_dropped = True
       self.route = None
       self.routes = []
-      result['status'] = 'routing'
+      result['status'] = 'routeUnavailable' if self.phone_dropped else 'routing'
       return result
     arrived = self.arrived_since and now_ns - self.arrived_since >= ARRIVED_NS
     self._traffic_eta(now_ns, credentials[1], coordinates, speed, bearing, settings['destination'], exclusions, progress.instruction)
@@ -181,6 +199,23 @@ class RouteRuntime:
                   nextManeuver=progress.next_maneuver, route=self.route.preview(),
                   controlValid=bool(speed is not None and fresh and drive_id > 0 and not progress.off_route and not arriving and stamp >= drive_id))
     return result
+
+  def _adopt_phone_trip(self, settings) -> None:
+    trip = self.owner.read_phone_trip(settings)
+    if trip is None or trip[0] == self.phone_trip:
+      return
+    self.phone_trip = trip[0]
+    try:
+      route = NavigationRoute(trip[1])
+    except ValidationError:
+      return
+    self.phone_route = self.route = route
+    self.routes = [route]
+    self.fetch_key = None
+    self.preview_only = False
+    self.retry_after = self.off_route_since = self.arrived_since = 0
+    self.phone_dropped = False
+    self.routes_revision = None
 
   def _may_reroute(self, coordinates, progress, destination) -> bool:
     """No reroutes before the car first reaches the route near its start, or near the destination (garages, lots)."""
@@ -291,13 +326,45 @@ def publish_status(pm, value: dict, phone_fix=None) -> None:
   pm.send('starpilotNavigation', message)
 
 
+def phone_gps_line(status) -> tuple | None:
+  """Why phone fixes are or are not arriving, as a change-only log key; counts and timing ride along unkeyed."""
+  if status is None:
+    return None
+  stale = status['receivedAgeMs'] > 10_000
+  return ('silent' if stale else status['reason'], bool(status['usable']))
+
+
+def corroborate(local_map, sm, phone, drive_id: int, now_ns: int, boot_offset_ns: int) -> None:
+  """Junction evidence is only read while a phone is guiding, once per published frame, and never across drives."""
+  changed = bool(drive_id and local_map.drive and drive_id != local_map.drive)
+  local_map.drive = drive_id or local_map.drive
+  if (phone is None or changed) and (local_map.last_event_ns or local_map.held is not None or local_map.odometer):
+    local_map.reset()
+  if phone is not None:
+    local_map.update(sm['mapdOut'], valid=sm.valid['mapdOut'], event_boot_ns=sm.logMonoTime['mapdOut'],
+                     received=sm.updated['mapdOut'], alive=sm.alive['mapdOut'], now_boot_ns=now_ns + boot_offset_ns)
+
+
 def main():
   from openpilot.cereal import messaging
   from openpilot.common.realtime import Ratekeeper
   from openpilot.common.swaglog import cloudlog
   owner = NavigationOwner()
   runtime = RouteRuntime(owner)
-  sm = messaging.SubMaster(['deviceState', *(service for service in GPS_SERVICES if service != 'starpilotNavigation')])
+  from openpilot.common.params import Params
+  from openpilot.starpilot.navigation.phone import (GuidanceHold, GuidanceLog, IphoneReminder, RouteAgreement, boot_offset_ns,
+                                                    read_phone_navigation, select_navigation, write_verdict)
+  from openpilot.starpilot.navigation.notification import LocalMapCorroborator
+  params = Params()
+  local_map = LocalMapCorroborator()
+  agreement = RouteAgreement()
+  hold = GuidanceHold()
+  guidance_log = GuidanceLog()
+  reminder = IphoneReminder()
+  last_reason = None
+  verdict_due = 0
+  last_phone_gps = None
+  sm = messaging.SubMaster(['deviceState', 'mapdOut', *(service for service in GPS_SERVICES if service != 'starpilotNavigation')])
   pm = messaging.PubMaster(['starpilotNavigation'])
   # Forward new phone measurements promptly; held fixes still need only a 1 Hz heartbeat.
   rate = Ratekeeper(5.)
@@ -317,7 +384,37 @@ def main():
         if now >= next_update_ns or phone_stamp != last_phone_stamp:
           next_update_ns = now + 1_000_000_000
           last_phone_stamp = phone_stamp
-          value = runtime.update(now, location(sm, now, phone_fix), drive_id)
+          gps_status = phone_gps_status(now)
+          gps_line = phone_gps_line(gps_status)
+          if gps_line != last_phone_gps:
+            last_phone_gps = gps_line
+            if gps_status is not None and gps_line is not None:
+              cloudlog.info('phone gps: %s usable=%s accepted=%s rejected=%s bounded=%s uncertaintyMs=%s', *gps_line,
+                            *(gps_status.get(key) for key in ('acceptedCount', 'rejectedCount', 'timingBounded', 'timingUncertaintyMs')))
+          fix = location(sm, now, phone_fix)
+          value = runtime.update(now, fix, drive_id)
+          official_active = params.get_bool('NavigationEnabled') and bool(params.get('NavDestination'))
+          phone_enabled = owner.read().get('phoneNavigation', False)
+          if not phone_enabled:
+            hold = GuidanceHold()
+          phone = hold.update(read_phone_navigation(now), now) if phone_enabled else None
+          if (sent := guidance_log.update(phone)) is not None:
+            cloudlog.event('phoneGuidance', **sent)
+          corroborate(local_map, sm, phone, drive_id, now, boot_offset_ns() if phone is not None else 0)
+          diagnostics = {}
+          value = select_navigation(value, phone, now_ns=now, drive_id=drive_id, official_active=official_active,
+                                    phone_enabled=phone_enabled, diagnostics=diagnostics, local_map=local_map,
+                                    speed=fix[2] if fix is not None and len(fix) > 2 else None, agreement=agreement, fix=fix)
+          reason = diagnostics['reason'], diagnostics.get('mapStatus', ''), diagnostics.get('mapReason', '')
+          if reason != last_reason:
+            last_reason = reason
+            # The published frame carries the junction's distance once confirmed, so keep the phone's own here.
+            cloudlog.info('notification navigation: %s %s detail=%s phone=%s', *reason, diagnostics.get('detail', ''))
+            verdict_due = 0
+          if phone is not None and now >= verdict_due:
+            verdict_due = now + 5_000_000_000
+            write_verdict(*reason, now)
+          value = reminder.update(value, phone, now_ns=now, drive_id=drive_id, phone_enabled=phone_enabled, official_active=official_active)
           publish_status(pm, value, phone_fix)
       except (ValidationError, OSError, ValueError):
         cloudlog.warning('navigation settings or route unavailable')

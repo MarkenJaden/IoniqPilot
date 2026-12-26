@@ -8,6 +8,7 @@ from openpilot.cereal import messaging
 import zstandard as zstd
 
 from openpilot.starpilot.models.catalog import BY_ID
+from openpilot.starpilot.models.receipt import JetlinkLoad, recorded_jetlink_message
 from openpilot.starpilot.galaxy import drive_analysis
 from openpilot.starpilot.galaxy.drive_analysis import analyze_route
 from openpilot.starpilot.galaxy.drive_history import DriveHistory
@@ -31,8 +32,8 @@ def event(kind, stamp, **fields):
   return message
 
 
-def write(root, number, events, *, lock=False, kind='rlog'):
-  name = f'{ROUTE}--{number}'
+def write(root, number, events, *, lock=False, kind='rlog', route=ROUTE):
+  name = f'{route}--{number}'
   segment = root / name
   segment.mkdir()
   (segment / f'{kind}.zst').write_bytes(zstd.compress(b''.join(item.as_reader().as_builder().to_bytes() for item in events)))
@@ -46,6 +47,24 @@ def selection(*segments):
 
 
 class DriveAnalysisTest(unittest.TestCase):
+  def test_recovers_route_date_from_late_gps_fix_after_invalid_boot_clock(self):
+    corrected = 1_790_334_400
+    final = BASE + 500_000_000
+    for has_fix in (True, False):
+      with self.subTest(has_fix=has_fix):
+        root = self.root / str(has_fix)
+        root.mkdir()
+        boot_clock = event('clocks', BASE, wallTimeNanos=1_760_534_400_000_000_000)
+        boot_clock.valid = False
+        events = [boot_clock, *self.sample(BASE, 10, True), *self.sample(final, 10, True),
+                  event('gpsLocationExternal', final, unixTimestampMillis=corrected * 1000 + 500, hasFix=has_fix),
+                  event('sentinel', final, type='endOfRoute')]
+        route = '00000009--f93c55a690'
+        segment = write(root, 0, events, route=route)
+        result = analyze_route(root, dict(selection(segment), routeId=route), permitted=lambda: True)
+        self.assertEqual(result['complete'], has_fix, result)
+        self.assertEqual(result['startTime'], corrected if has_fix else None)
+
   def test_dashboard_recovers_prefix_before_locked_and_empty_tail_without_changing_logs(self):
     first = write(self.root, 0, [*self.sample(BASE, 10, True), *self.sample(BASE + 500_000_000, 10, True),
                                  event('sentinel', BASE + 500_000_000, type='endOfSegment')], kind='qlog')
@@ -452,6 +471,36 @@ class DriveAnalysisTest(unittest.TestCase):
     result = analyze_route(self.root, selection(segment), permitted=lambda: True)
     self.assertIn('Small model (identity not recorded)', result['model'])
     self.assertNotIn(f'{BY_ID["sc23"].name} (Small)', result['model'])
+
+  def test_jetlink_model_is_named_by_the_hash_that_ran(self):
+    ran, other = 'b' * 64, 'c' * 64
+    init = messaging.new_message('initData', valid=True)
+    init.logMonoTime = BASE
+    entry = init.initData.init('params').init('entries', 1)[0]
+    entry.key = 'JetlinkModel'
+    load = messaging.new_message(None, valid=True)
+    load.logMonoTime = BASE + 50_000_000
+    load.logMessage = recorded_jetlink_message(JetlinkLoad(BASE + 40_000_000, ran))
+    small = self.load_event(stamp=BASE + 200_000_000)
+    for number, (pick, index, expected) in enumerate((
+      (ran, {}, 'Springbock (Jetlink)'),
+      (other, {}, f'{ran[:16]} (Jetlink)'),
+      (other, {ran: 'Indexed'}, 'Indexed (Jetlink)'),
+    )):
+      with self.subTest(expected=expected), mock.patch.object(drive_analysis, '_jetlink_names', return_value=index):
+        entry.value = json.dumps({'sha256': pick, 'displayName': 'Springbock'}).encode()
+        root = self.root / str(number)
+        root.mkdir()
+        events = [init, load, *self.model_events(big=True)]
+        result = analyze_route(root, selection(write(root, 0, events, kind='qlog')), permitted=lambda: True)
+        self.assertTrue(result['complete'], result)
+        self.assertEqual(result['model'], expected)
+    root = self.root / 'fallback'
+    root.mkdir()
+    events = [init, load, small, event('drivingModelData', BASE + 300_000_000, big=False), *self.model_events(big=True)]
+    with mock.patch.object(drive_analysis, '_jetlink_names', return_value={ran: 'Indexed'}):
+      result = analyze_route(root, selection(write(root, 0, events, kind='qlog')), permitted=lambda: True)
+    self.assertEqual(result['model'], f'Indexed (Jetlink) → {BY_ID["sc23"].name} (Small)')
 
   def test_failed_or_unconfirmed_load_never_overrides_actual_output(self):
     events = [self.load_event('cinquev3', True), *self.model_events()]
