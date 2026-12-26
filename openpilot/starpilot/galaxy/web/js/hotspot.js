@@ -30,6 +30,7 @@ export const GalaxyHotspot = {
   watch: { mode() { this.stop(); this.start() } },
   methods: {
     switchRow,
+    stateLabel(state) { return ({ active: 'Broadcasting', disabled: 'Off', error: 'Error', starting: 'Starting', unavailable: 'Unavailable', waiting: 'Paused' })[state] || state },
     start() { if (this.mode === 'local') { this.active = true; this.refresh() } },
     stop() {
       this.active = false; this.generation++; clearTimeout(this.timer); this.controller?.abort()
@@ -83,12 +84,12 @@ export const GalaxyHotspot = {
       }
     },
   },
-  template: `<section class="gx-card gx-settings__section gx-hotspot"><div class="gx-section__header"><i class="bi bi-broadcast-pin" aria-hidden="true"></i><span class="gx-section__title">Galaxy Wi-Fi Hotspot</span><span v-if="snapshot" class="gx-chip">{{ snapshot.config.ssid }}</span></div>
+  template: `<section class="gx-card gx-settings__section gx-hotspot"><div class="gx-section__header"><i class="bi bi-broadcast-pin" aria-hidden="true"></i><span class="gx-section__title">Galaxy Wi-Fi Hotspot</span><span v-if="snapshot" class="gx-pill">{{ snapshot.config.ssid }}</span></div>
     <GxState v-if="mode !== 'local'">Connect to your comma to configure the hotspot.</GxState>
     <GxState v-else-if="!snapshot && !error" loading>Loading hotspot settings…</GxState>
     <template v-if="snapshot && draft">
-      <GxNotice v-if="['starting', 'error', 'unavailable'].includes(snapshot.state)" class="gx-inset" :busy="snapshot.state === 'starting'" :tone="['error', 'unavailable'].includes(snapshot.state) ? 'warn' : 'info'">Status: {{ snapshot.state }} {{ snapshot.reason }}</GxNotice>
-      <GalaxySettingRow feedback="draft" :row="switchRow('Broadcast hotspot automatically', draft.enabled, snapshot.config.ssid + ' · Status: ' + snapshot.state + (snapshot.reason ? ' (' + snapshot.reason + ')' : ''))" :index="0"
+      <GxNotice v-if="['starting', 'error', 'unavailable'].includes(snapshot.state)" class="gx-inset" :busy="snapshot.state === 'starting'" :tone="['error', 'unavailable'].includes(snapshot.state) ? 'warn' : 'info'">Status: {{ stateLabel(snapshot.state) }} {{ snapshot.reason }}</GxNotice>
+      <GalaxySettingRow feedback="draft" :row="switchRow('Broadcast hotspot automatically', draft.enabled, snapshot.config.ssid + ' · Status: ' + stateLabel(snapshot.state) + (snapshot.reason ? ' (' + snapshot.reason + ')' : ''))" :index="0"
         :busy="busy" :disabled="!snapshot.editable" :save-value="(index, value) => { draft.enabled = value === 'On' }" />
       <div class="gx-row gx-hotspot__row">
         <div class="gx-row__info">
@@ -108,7 +109,7 @@ export const GalaxyHotspot = {
         </div>
         <a class="gx-btn gx-btn--tonal" :href="snapshot.url">Open {{ snapshot.url }}</a>
       </div>
-      <details class="gx-hotspot__details gx-starport-wiki">
+      <details class="gx-hotspot__details gx-starport-wiki gx-disclosure">
         <summary>How hotspot access works</summary>
         <ul class="gx-install-benefits">
           <li><i class="bi bi-power" aria-hidden="true"></i><span>Starts automatically when enabled. Needs the comma on and Wi-Fi available.</span></li>

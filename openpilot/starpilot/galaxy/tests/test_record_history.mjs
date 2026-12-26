@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { RouteWorkspace } from '../web/js/route-workspace.js'
 import { CameraViewer } from '../web/js/camera-viewer.js'
-import { BottomNav } from '../web/js/bottom-nav.js'
 import { LocalHistoryFeed, LocalRecordingsPage, availableFiles, hasVideo, validLocalHistory, quickRoadUrl,
   segmentSummaryUrl, validSegmentSummary, routeFiles, firstQuickVideo, routeDate, connectRouteUrl, routeMatchesSearch } from '../web/js/record-history.js'
 
@@ -60,12 +59,10 @@ assert.equal(connectRouteUrl({ ...connected, routeId: `0000000000000000|${curren
 const cards = LocalRecordingsPage.computed.routeCards.call({ query: "", data: { routes: [connected] } })
 assert.equal(cards[0].routeId, current)
 const app = readFileSync(new URL('../web/js/app.js', import.meta.url), 'utf8')
-assert.match(app, /<LocalRecordingsPage v-else-if="isActive\('\/recordings'\) && authState.localAccess"/)
-assert.match(app, /<div class="gx-nav-section"><div class="gx-nav-section__title">Routes<\/div><button[^>]*@click="goFromMenu\('\/recordings'\)"/)
-assert.match(app, /<div v-else-if="isActive\('\/recordings'\)" class="gx-stack">\s*<GxState[^>]*>Routes are unavailable through the Galaxy tunnel\. Open Galaxy locally to access Routes\.<\/GxState>\s*<LocalAccess :mode="state.monitorMode" :on-unauthorized="sessionExpired" \/>/)
-assert.match(app, /<BottomNav :path="route.path" @navigate="go"/)
-assert.doesNotMatch(BottomNav.template, /disabled|localAccess/)
-assert.match(BottomNav.template, /@click="\$emit\('navigate', item.path\)"/)
+assert.match(app, /<LocalRecordingsPage v-else-if="isActive\('\/recordings'\)" :mode="state.monitorMode" :remote="!authState.localAccess"/)
+assert.match(app, /v-for="item in menuItems"[^>]*@click="goFromMenu\(item.path\)"/)
+assert.doesNotMatch(app, /Routes are unavailable through the Galaxy tunnel/)
+assert.match(app, /class="gx-bottom-bar__home"[^\n]*@click="go\('\/'\)"/)
 
 function fixture() {
   const requests = [], states = [], timers = new Map()
@@ -207,6 +204,7 @@ globalThis.document = priorDocument
 const camera = { ...CameraViewer.data(), segment: history.routes[0].segments[0], camera: 'qcamera', $refs: {},
   unauthorized() { this.revoked = true } }
 Object.assign(camera, CameraViewer.methods)
+Object.defineProperty(camera, 'source', { get: () => CameraViewer.computed.source.call(camera) })
 Object.defineProperty(camera, 'url', { get: () => CameraViewer.computed.url.call(camera) })
 const oldFetch = globalThis.fetch
 let sessionRequest

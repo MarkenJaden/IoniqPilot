@@ -33,16 +33,23 @@ feed.stop()
 assert.ok(GalaxySettingRow.emits.includes("reset-default"))
 
 const renderTemplate = compile(GalaxySettingRow.template, { decodeEntities: raw => raw })
-const rowContext = context => ({ ...context, presentedRow: GalaxySettingRow.computed.presentedRow.call(context) })
+const rowContext = context => {
+  // The computed values the row template reads; a lock shows only for a row marked as needing Alpha Long or the cable.
+  const lockKind = GalaxySettingRow.computed.lockKind.call(context)
+  const presentedRow = GalaxySettingRow.computed.presentedRow.call(context)
+  return { ...context, lockKind, lockText: GalaxySettingRow.computed.lockText.call({ ...context, lockKind }), presentedRow,
+           briefReason: GalaxySettingRow.computed.briefReason.call({ ...context, presentedRow }) }
+}
 const render = (context, cache) => renderTemplate(rowContext(context), cache)
 function buttons(node) {
   if (!node || typeof node !== "object") return []
   return [...(node.type === "button" ? [node] : []), ...(Array.isArray(node.children) ? node.children.flatMap(buttons) : [])]
 }
 const context = { compact: false, row, index: 2, control: "switch", currentValue: "Off", dimmed: false, locked: false, busy: false, updating: false,
-  showDefault: true, onSwitch: () => {}, $emit: (...args) => events.push(args) }
+  isFineScrubbing: false, showDefault: true, onSwitch: () => {}, $emit: (...args) => events.push(args) }
 const events = []
-const button = buttons(render(context, [])).find(node => node.children === "Default")
+const isReset = node => node.props.class.includes("gx-setting-default")
+const button = buttons(render(context, [])).find(node => isReset(node))
 assert.ok(button, "the button is actually rendered for a setting with a default")
 assert.equal(button.props.disabled, false)
 assert.equal(button.props["aria-label"], "Reset Use StarPilot Widgets to default")
@@ -50,9 +57,9 @@ button.props.onClick()
 assert.deepEqual(events, [["reset-default", 2]])
 const savingRow = render({ ...context, locked: true, busy: true }, [])
 assert.equal(savingRow.props.inert, true, "saving blocks interaction without dimming controls")
-assert.equal(buttons(savingRow).find(node => node.children === "Default").props.disabled, false)
-assert.equal(buttons(render({ ...context, dimmed: true }, [])).find(node => node.children === "Default").props.disabled, true)
-assert.equal(buttons(render({ ...context, row: { ...row, defaultValue: null }, showDefault: false }, [])).some(node => node.children === "Default"), false)
+assert.equal(buttons(savingRow).find(node => isReset(node)).props.disabled, false)
+assert.equal(buttons(render({ ...context, dimmed: true }, [])).find(node => isReset(node)).props.disabled, true)
+assert.equal(buttons(render({ ...context, row: { ...row, defaultValue: null }, showDefault: false }, [])).some(node => isReset(node)), false)
 
 // A successful mutation invalidates every active consumer without user refreshes.
 let savedValue = "Off"
@@ -76,4 +83,4 @@ consumer.stop()
 assert.equal(GalaxySettingRow.computed.showDefault.call(rowContext({ row })), true)
 assert.equal(GalaxySettingRow.computed.showDefault.call(rowContext({ row: { ...row, value: 'On' } })), false)
 assert.equal(GalaxySettingRow.computed.showDefault.call(rowContext({ row: { ...row, value: '0.9', defaultValue: '0.90' } })), false)
-assert.equal(buttons(render({ ...context, showDefault: false }, [])).some(node => node.children === 'Default'), false)
+assert.equal(buttons(render({ ...context, showDefault: false }, [])).some(node => isReset(node)), false)

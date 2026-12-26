@@ -74,7 +74,7 @@ def create_ccnc_adrv_messages(packer, CP, CAN, frame, enabled, main_cruise_enabl
                               hba_icon=0,
                               left_escalated=False, right_escalated=False,
                               left_warning_lamp=False, right_warning_lamp=False,
-                              left_sound_active=False, right_sound_active=False):
+                              left_sound_active=False, right_sound_active=False, hide_aeb_off_icon=False):
   ret = [
     _create_ccnc_adrv_message(CP.carFingerprint, address, CAN.ECAN, frame // period)
     for address, period in _CCNC_ADRV_PERIODS[CP.carFingerprint].items() if frame % period == 0
@@ -82,7 +82,7 @@ def create_ccnc_adrv_messages(packer, CP, CAN, frame, enabled, main_cruise_enabl
   if frame % 5 == 0:
     ret.extend(create_ccnc_angle_long_status_messages(
       packer, CP, CAN, frame // 5, enabled, main_cruise_enabled, hud, out, is_metric,
-      steering_available, steering_active, hba_icon,
+      steering_available, steering_active, hba_icon, hide_aeb_off_icon=hide_aeb_off_icon,
     ))
     ret.extend(create_ccnc_blindspot_status_messages(
       packer, CP, CAN, frame // 5, left_blindspot, right_blindspot, left_escalated, right_escalated,
@@ -115,6 +115,52 @@ def _create_ccnc_adrv_message(car_fingerprint, address: int, bus: int, counter: 
   d[1] = (crc >> 8) & 0xFF
   return CanData(address, bytes(d), bus)
 
+def create_wind_cluster_keepalive(CAN, counter: int) -> CanData:
+  # Factory Wind standby matches the Ioniq 5 PE cluster packet exactly.
+  return _create_ccnc_adrv_message(CAR.HYUNDAI_IONIQ_5_PE, 0x1E0, CAN.ECAN, counter)
+
+
+def create_wind_adrv_keepalives(CAN, frame: int) -> list[CanData]:
+  return [_create_ccnc_adrv_message(CAR.HYUNDAI_IONIQ_5_PE, address, CAN.ECAN, frame // 20)
+          for address in (0x345, 0x38C)] if frame % 20 == 0 else []
+
+
+_WIND_PARKED_ADRV = {
+  0x100: (1, "000000000000210000000000fb02000070ffff0008000000"),
+  0x500: (20, "00000000000000000000000000000000"),
+  0x160: (2, "0000000000000000fffc0100a8001000"),
+  0x161: (5, "000000c000000000c0fff0c003000040000000000000000000ff000000000000"),
+  0x162: (5, "0000002700000000c0ff00000000000000000000000000000000000000000000"),
+  0x1BA: (5, "0000000000000088020000000000000000010000000000ff"),
+  0x1E5: (5, "00000000000000000000220300000080"),
+  0x1EA: (5, "000000080000000000000000000000ff000000000000000000000000000f0f00"),
+  0x200: (5, "0000000c401b0000"),
+  0x1DA: (100, "0000002200310000000000000000000000000000000000000000000000000000"),
+}
+_WIND_ACAN_ADRV = (0x100, 0x500)
+
+
+def _wind_parked_frame(address: int, bus: int, counter: int) -> CanData:
+  d = bytearray.fromhex(_WIND_PARKED_ADRV[address][1])
+  d[2] = counter & 0xFF
+  crc = hkg_can_fd_checksum(address, None, d)
+  d[0], d[1] = crc & 0xFF, (crc >> 8) & 0xFF
+  return CanData(address, bytes(d), bus)
+
+
+def create_wind_parked_adrv_messages(CAN, frame: int, parked: bool) -> list[CanData]:
+  ret = []
+  for address, (period, _) in _WIND_PARKED_ADRV.items():
+    if frame % period != 0:
+      continue
+    if address in _WIND_ACAN_ADRV:
+      if parked:
+        ret += [_wind_parked_frame(address, bus, frame // period) for bus in (CAN.ACAN, CAN.CAM)]
+    else:
+      ret.append(_wind_parked_frame(address, CAN.ECAN, frame // period))
+  return ret
+
+
 def _set_ccnc_message_signals(packer, message_name: str, dat: bytearray, values: dict) -> None:
   dbc_msg = packer.dbc.name_to_msg[message_name]
   for name, value in values.items():
@@ -138,9 +184,9 @@ def _create_ccnc_adrv_message_with_signals(packer, CP, CAN, address: int, counte
 def create_ccnc_acc_control(packer, CAN, enabled: bool, accel: float,
                             stop_request: bool, cruise_standstill: bool, gas_override: bool, set_speed: float,
                             main_mode_acc: int, lead_distance: float, lead_rel_speed: float, lead_visible: bool,
-                            v_ego: float, jerk_lower: float = 0.7, jerk_upper: float = 0.7):
+                            v_ego: float, jerk_lower: float = 0.7, jerk_upper: float = 0.7, stop_hold: bool = False):
   accel = float(np.clip(accel, -3.5, 2.0))
-  if not enabled or gas_override or stop_request:
+  if not enabled or gas_override or (stop_request and not (stop_hold and accel < 0.0)):
     accel = 0.0
 
   lead_visible = bool(enabled and lead_visible)
@@ -177,12 +223,12 @@ def create_ccnc_acc_control(packer, CAN, enabled: bool, accel: float,
 def create_ccnc_angle_long_status_messages(packer, CP, CAN, counter: int, enabled: bool = False,
                                          main_cruise_enabled: bool = False, hud=None, out=None,
                                          is_metric: bool = True, steering_available: bool = False,
-                                         steering_active: bool = False, hba_icon: int = 0) -> list[CanData]:
+                                         steering_active: bool = False, hba_icon: int = 0, *, hide_aeb_off_icon: bool = False) -> list[CanData]:
   cruise_speed = round(out.vCruiseCluster * (1 if is_metric else CV.KPH_TO_MPH)) if out is not None else 0
   display_speed = (40 if is_metric else 25) if cruise_speed > (145 if is_metric else 90) else max(cruise_speed, 0)
   main_standby = bool(main_cruise_enabled and not enabled)
   values_161 = {
-    "FCA_ICON": 1,
+    "FCA_ICON": 0 if hide_aeb_off_icon else 1,
     "FCA_ALT_ICON": 0,
     "FCA_IMAGE": 0,
     "ALERTS_1": 0,

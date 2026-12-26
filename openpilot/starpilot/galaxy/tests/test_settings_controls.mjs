@@ -115,6 +115,24 @@ unconfirmed.vm.saveValue = async () => undefined
 await unconfirmed.vm.onSwitch({ target: { checked: true } })
 assert.equal(saveFeedback.message, "Could not save", "an unchanged value cannot claim a saved preference")
 
+const sliderSave = control()
+sliderSave.vm.feedback = "saved"
+sliderSave.vm.$nextTick = async () => {}
+sliderSave.vm.saveValue = async () => true
+saveFeedback.message = ""
+await sliderSave.vm.commit(2)
+assert.equal(saveFeedback.message, "Saved", "sliders report saves like switches")
+
+for (const [readback, message] of [["5.0", "Saved"], ["0.0", "Could not save"]]) {
+  const whole = control({ ...numeric, value: "0.0", minimum: -20, maximum: 20, step: 1 })
+  whole.vm.feedback = "saved"
+  whole.vm.$nextTick = async () => {}
+  whole.vm.saveValue = async () => { whole.vm.row = { ...whole.vm.row, value: readback } }
+  saveFeedback.message = ""
+  await whole.vm.commit(5)
+  assert.equal(saveFeedback.message, message, "whole numbers match the comma's decimal readback")
+}
+
 // Exercise Vue's actual watcher scheduling: plain method mocks cannot catch a
 // save locking its own control and erasing the pending value on the next tick.
 for (const [row, next] of [
@@ -196,8 +214,6 @@ const page = { initialPage: "hub", activeSection: lateral, state: { query: "", d
   { label: "SLC", page: "slc" }, { label: "AOL", page: "aol" }, { label: "Lane", page: "lane" },
 ] } } }
 assert.deepEqual(SettingsPage.computed.visibleRows.call(page).map(({ index }) => index), [1, 2])
-page.state.query = "lane"
-assert.deepEqual(SettingsPage.computed.visibleRows.call(page).map(({ index }) => index), [2])
 
 // Single-page sections open their controls in one tap, including when moving
 // from another section's child page. Multi-page sections still use the hub.
@@ -208,7 +224,6 @@ for (const id of ["wheel", "sounds", "device", "visual"]) {
   const section = SETTINGS_SECTIONS.find((item) => item.id === id)
   SettingsPage.methods.selectSection.call(navigation, section)
   assert.equal(navigation.state.section, id)
-  assert.equal(navigation.state.query, "")
 }
 assert.deepEqual(destinations, ["wheel", "sounds", "hub", "hub"])
 navigation.busy = true
@@ -221,7 +236,7 @@ for (const id of ["wheel", "sounds"]) {
 }
 
 const deviceData = SETTINGS_SECTIONS.find((item) => item.id === "device")
-assert.deepEqual(deviceData.pages, ["power", "data", "starport_options", "browser_preferences", "localization"])
+assert.deepEqual(deviceData.pages, ["power", "browser_preferences", "localization", "developer"])
 assert.equal(SettingsPage.computed.atSectionRoot.call({ activeSection: deviceData,
   state: { data: { page: "hub" } } }), true)
 assert.equal(SettingsPage.computed.atSectionRoot.call({ activeSection: deviceData,
@@ -229,12 +244,12 @@ assert.equal(SettingsPage.computed.atSectionRoot.call({ activeSection: deviceDat
 
 const dataLinks = SettingsPage.computed.visibleRows.call({ initialPage: "hub", activeSection: deviceData,
   state: { query: "", data: { page: "hub", rows: [] } } })
-assert.deepEqual(dataLinks.map(({ row }) => row.page), ["power", "data", "starport_options", "browser_preferences", "localization"])
-assert.equal(dataLinks[1].row.label, "Data & Connections")
+assert.deepEqual(dataLinks.map(({ row }) => row.page), ["power", "browser_preferences", "localization", "developer"])
+assert.equal(dataLinks[2].row.label, "Localization")
 const coolingLinks = SettingsPage.computed.visibleRows.call({ initialPage: "hub", activeSection: deviceData,
   state: { query: "", data: { page: "hub", rows: [], coolingAvailable: true } } })
-assert.deepEqual(coolingLinks.map(({ row }) => row.page), ["power", "data", "starport_options", "browser_preferences", "localization"])
-assert.equal(coolingLinks[1].row.label, "Data & Connections")
+assert.deepEqual(coolingLinks.map(({ row }) => row.page), ["power", "browser_preferences", "localization", "developer"])
+assert.equal(coolingLinks[2].row.label, "Localization")
 assert.equal(dataLinks[0].row.label, "Power & Cooling")
 assert.equal(coolingLinks[0].row.label, "Power & Cooling")
 

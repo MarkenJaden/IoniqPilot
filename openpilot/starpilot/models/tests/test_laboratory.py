@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from openpilot.starpilot.models.catalog import ARTIFACT_ABI, CATALOG_PATH, COMPILER_REVISION
+from openpilot.starpilot.models.catalog import ARTIFACT_ABI, CATALOG_PATH, COMPILER_REVISION, MANIFEST_VERSION
 from openpilot.starpilot.models.laboratory import ModelLaboratory, configuration
 from openpilot.starpilot.models.manager import ModelError, ModelManager, artifact_path, atomic_json, validate_manifest
 
@@ -22,6 +22,7 @@ class LaboratoryTest(unittest.TestCase):
     self.parked = True
     self.gpu = False
     self.manifest = json.loads(CATALOG_PATH.read_text())
+    self.manifest["manifest_version"] = MANIFEST_VERSION
     self.payloads = {}
     for mid in ('gwm8223', 'sc23'):
       row = next(row for row in self.manifest['models'] if row['id'] == mid)
@@ -52,7 +53,9 @@ class LaboratoryTest(unittest.TestCase):
       self.lab.action('download', {'model': mid})
     else:
       self.manager.action('download', {'model': mid})
+    assert self.manager.worker is not None
     self.manager.worker.join(3)
+    assert self.manager.worker is not None
     self.assertFalse(self.manager.worker.is_alive())
     self.assertEqual(self.manager.snapshot()['progress'], 'Downloaded!')
 
@@ -114,12 +117,18 @@ class LaboratoryTest(unittest.TestCase):
     self.manager.refresh_catalog = True
     self.lab.snapshot()
     worker = self.manager.worker
-    self.assertIsNotNone(worker)
+    assert worker is not None
     worker.join(3)
     self.assertFalse(worker.is_alive())
     self.assertEqual(self.manager.snapshot()['progress'], 'Catalog updated')
     self.lab.snapshot()
     self.assertIs(self.manager.worker, worker)
+
+  def test_snapshot_does_not_reread_the_catalog_for_each_model(self):
+    from openpilot.starpilot.models import laboratory, manager
+    with patch.object(manager, 'catalog', wraps=manager.catalog) as reads, patch.object(laboratory, 'catalog', reads):
+      self.assertGreater(self.lab.snapshot()['summary']['published'], 10)
+      self.assertLessEqual(reads.call_count, 3)
 
   def test_two_big_models_are_rejected_before_configuration_is_written(self):
     self.gpu = True
@@ -160,6 +169,7 @@ class LaboratoryTest(unittest.TestCase):
     filename = artifact_path('gwm8223', self.root, 'amd').name
     self.payloads[filename] = b'corrupt'
     self.lab.action('download', {'model': 'gwm8223'})
+    assert self.manager.worker is not None
     self.manager.worker.join(3)
     self.assertIn('checksum', self.manager.snapshot()['progress'])
     self.assertFalse(artifact_path('gwm8223', self.root, 'amd').exists())

@@ -2,24 +2,24 @@
   "mode": "offline-preview",
   "tools": [
     {
-      "name": "Bluetooth",
-      "path": "/bluetooth",
-      "icon": "bi-bluetooth",
-      "description": "Adapter power, saved devices and connections",
-      "availability": "local-only"
-    },
-    {
-      "name": "Cameras & Monitoring",
-      "path": "/cameras",
+      "name": "Cameras",
+      "path": "/controls/category/cameras",
       "icon": "bi-camera-video",
       "description": "Live cabin previews, Side Camera, Sentry motion, and V-ASM settings",
       "availability": "local-only",
       "children": [
         {
-          "name": "Blind Spot Camera & Preview",
+          "name": "Live Camera",
+          "path": "/cameras/live",
+          "icon": "bi-person-video",
+          "description": "Watch the cabin or road cameras live from anywhere while the vehicle is off.",
+          "availability": "local-only"
+        },
+        {
+          "name": "Adj Spot Camera",
           "path": "/cameras/pip",
           "icon": "bi-camera-video",
-          "description": "Adjust the camera crop with a live cabin preview.",
+          "description": "Choose when the camera preview appears and adjust its crop.",
           "availability": "local-only"
         },
         {
@@ -30,7 +30,7 @@
           "availability": "local-only"
         },
         {
-          "name": "V-ASM",
+          "name": "V-ASM Spot Monitoring",
           "path": "/cameras/vasm",
           "icon": "bi-eye",
           "description": "Preview the cabin camera, draw window regions, and adjust visual spot-monitoring choices.",
@@ -39,11 +39,41 @@
       ]
     },
     {
-      "name": "Galaxy Access & Install",
+      "name": "Galaxy Access & App",
       "path": "/galaxy",
       "icon": "bi-globe2",
-      "description": "Pair for remote access, install Galaxy, or set up a Wi-Fi hotspot",
-      "availability": "local-only"
+      "description": "Set up remote access and install the app",
+      "availability": "local-only",
+      "children": [
+        {
+          "name": "Networks",
+          "path": "/networks",
+          "icon": "bi-wifi",
+          "description": "Preferred Wi-Fi, cellular data and the Galaxy hotspot",
+          "availability": "local-only"
+        },
+        {
+          "name": "Bluetooth",
+          "path": "/bluetooth",
+          "icon": "bi-bluetooth",
+          "description": "Adapter power, saved devices and connections",
+          "availability": "local-only"
+        },
+        {
+          "name": "Uniden",
+          "path": "/bluetooth/uniden",
+          "icon": "bi-broadcast-pin",
+          "description": "Detector preferences, alert colors, frequency rules, and lockouts",
+          "availability": "local-only"
+        },
+        {
+          "name": "Controllers",
+          "path": "/bluetooth/controllers",
+          "icon": "bi-controller",
+          "description": "Assign USB or Bluetooth controller buttons to driving actions",
+          "availability": "local-only"
+        }
+      ]
     },
     {
       "name": "Ioniq Diagnostics & Fuel",
@@ -53,8 +83,8 @@
       "availability": "local-only"
     },
     {
-      "name": "Logs & Diagnostics",
-      "path": "/logs",
+      "name": "System",
+      "path": "/controls/category/system",
       "icon": "bi-exclamation-triangle",
       "description": "Logs, diagnostics, drive state, and help",
       "availability": "partial-preview",
@@ -72,13 +102,6 @@
           "path": "/logs/crashes",
           "icon": "bi-file-text",
           "description": "Read local reports",
-          "availability": "local-only"
-        },
-        {
-          "name": "StarPort Logs",
-          "path": "/logs/starport",
-          "icon": "bi-phone",
-          "description": "Session logs and a download for bug reports",
           "availability": "local-only"
         },
         {
@@ -103,17 +126,17 @@
           "availability": "local-only"
         },
         {
-          "name": "Help & Community",
+          "name": "Get help",
           "path": "/logs/help",
           "icon": "bi-life-preserver",
-          "description": "Guides and community help",
+          "description": "Send StarPort, phone app, or controller logs, or ask on Discord",
           "availability": "always"
         }
       ]
     },
     {
       "name": "Models",
-      "path": "/manage_models",
+      "path": "/controls/category/models",
       "icon": "bi-cpu",
       "description": "Models, downloads, Jetlink, and Model Laboratory",
       "availability": "local-only"
@@ -149,13 +172,6 @@
       ]
     },
     {
-      "name": "Networks",
-      "path": "/networks",
-      "icon": "bi-wifi",
-      "description": "Preferred Wi-Fi, cellular data and the Galaxy hotspot",
-      "availability": "local-only"
-    },
-    {
       "name": "System Tools",
       "path": "/system",
       "icon": "bi-arrow-repeat",
@@ -163,7 +179,7 @@
       "availability": "local-only"
     },
     {
-      "name": "Colors & Layout",
+      "name": "Driving Screen Widgets, Colors & Layout",
       "path": "/theme_maker",
       "icon": "bi-palette-fill",
       "description": "Widgets, colors, road and display options for Big and Small layouts",

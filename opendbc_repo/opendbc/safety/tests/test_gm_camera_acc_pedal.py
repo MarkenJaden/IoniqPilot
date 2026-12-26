@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.gm import gmcan
-from opendbc.car.gm.values import CAR, DBC
+from opendbc.car.gm.values import CAR, DBC, VOLT_ASCM_CAMERA_BRAKE_BASE
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 
@@ -47,6 +47,7 @@ class TestGmCameraAccPedal(unittest.TestCase):
       alternate = self.word in tuple(base + i for base in (0xE500, 0xE510, 0xE520, 0xE540, 0xE560) for i in (1, 3)) or self.word in (
         0xE101, 0xE103, 0xE111, 0xE113,
                                 0xE401, 0xE403, 0xE411, 0xE413, 0xE421, 0xE423, 0xE441, 0xE443, 0xE461, 0xE463,
+                                0xEA01, 0xEA03, 0xEA05, 0xEA07,
                                 0xE301, 0xE303, 0xE311, 0xE313, 0xE321, 0xE323, 0xE341, 0xE343, 0xE361, 0xE363,
                                 0xC171, 0xE201, 0xE203, 0xE211, 0xE213, 0xE221, 0xE223, 0xE241, 0xE243, 0xE261, 0xE263)
       gateway_f1 = self.word in (0xE301, 0xE303, 0xE321, 0xE323, 0xE341, 0xE343, 0xE361, 0xE363)
@@ -110,6 +111,53 @@ class TestGmCameraAccPedal(unittest.TestCase):
     checksum = (0x10000 - (mode << 12) - raw - idx) & 0xFFFF
     return libsafety_py.make_CANPacket(0x315, 2, bytes([(mode << 4) | (raw >> 8), raw & 255,
                                                      checksum >> 8, checksum & 255, idx]))
+
+  def test_volt_ascm_camera_brake_is_opt_in_and_preserves_safety(self):
+    for base, opt_in in ((0x4E07, 0xEA00), (0xE403, 0xEA01)):
+      with self.subTest(base=hex(base)):
+        self.init(opt_in)
+        if self.release:
+          self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(0, mode=1)))
+          self.assertEqual(self.safety.safety_fwd_hook(0, 0x123), -1)
+          continue
+        self.assertTrue(self.safety.safety_tx_hook(self.sdgm_hold(0, mode=1)))
+        self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(40)))
+        self.assertFalse(self.safety.safety_tx_hook(self.brake()))
+        self.assertEqual(self.safety.safety_fwd_hook(2, 0x315), -1)
+        self.observations(analog=opt_in == 0xEA01)
+        self.safety.set_controls_allowed(True)
+        self.assertTrue(self.safety.safety_tx_hook(self.sdgm_hold(40)))
+        self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(401)))
+        self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x315, 2, bytes(5))))
+        if opt_in == 0xEA01:
+          self.assertTrue(self.safety.safety_tx_hook(self.gas(-650)))
+          self.assertTrue(self.safety.safety_tx_hook(self.sdgm_hold(0, mode=1)))
+          self.assertTrue(self.safety.safety_tx_hook(self.pedal()))
+        self.init(base)
+        self.assertTrue(self.safety.safety_tx_hook(self.brake()))
+        self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(0, mode=1)))
+
+  def test_ascm_legacy_brake_bus_retains_auto_hold_and_release(self):
+    for word in (0xEA02, 0xEA03, 0xEA06, 0xEA07):
+      with self.subTest(word=hex(word)):
+        self.init(word)
+        hold = self.sdgm_hold(100)
+        if self.release:
+          self.assertFalse(self.safety.safety_tx_hook(hold))
+          self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(0, mode=1)))
+          continue
+        pedal = VOLT_ASCM_CAMERA_BRAKE_BASE[word] in (0xE423, 0xE463)
+        self.assertFalse(self.safety.safety_tx_hook(hold))
+        for _ in range(320):
+          self.observations(speed=100, sensor=pedal, analog=pedal)
+        self.observations(brake=True, sensor=pedal, analog=pedal)
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x315, 0, bytes(hold.data[0:5]))))
+        self.assertTrue(self.safety.safety_tx_hook(hold))
+        self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(241, idx=1)))
+        self.observations(gas=True, sensor=pedal, analog=pedal)
+        self.assertFalse(self.safety.safety_tx_hook(self.sdgm_hold(100, idx=1)))
+        self.assertTrue(self.safety.safety_tx_hook(self.sdgm_hold(0, idx=1, mode=1)))
 
   def test_volt_sdgm_exact_compositions_and_cam_brake_credit(self):
     for base in (0xE500, 0xE520, 0xE540, 0xE560):
@@ -586,6 +634,131 @@ class TestGmCameraAccPedal(unittest.TestCase):
           else:
             self.neutral_pair()
             self.assertTrue(self.safety.safety_tx_hook(self.pedal()))
+
+  def test_volt_ascm_fixed_launch_requires_matching_pedal_and_neutral_pair(self):
+    def sample(first=310, second=598):
+      data = bytearray(first.to_bytes(2, 'big') + second.to_bytes(2, 'big') + bytes([self.sensor_counter, 0]))
+      self.sensor_counter += 1
+      data[5] = gmcan.pedal_crc(data)
+      self.rx(0x201, data)
+
+    for word in (0xE403, 0xE423, 0xE443, 0xE463, 0xE401, 0xE402, 0xE303, 0xE503):
+      with self.subTest(word=hex(word)):
+        self.init(word)
+        if self.release:
+          self.assertFalse(self.safety.safety_tx_hook(self.packet(gmcan.create_volt_ascm_launch(0))))
+          continue
+        sample()
+        self.observations(sensor=False)
+        self.safety.set_controls_allowed(True)
+        self.neutral_pair()
+        volt = self.packet(gmcan.create_volt_ascm_launch(0))
+        self.assertFalse(self.safety.safety_tx_hook(volt))
+        sample()
+        sample()
+        if word not in (0xE403, 0xE423, 0xE443, 0xE463):
+          self.assertFalse(self.safety.safety_tx_hook(volt))
+          continue
+        self.assertFalse(self.safety.safety_tx_hook(self.pedal()))
+        for pos in (1, 3):
+          data = bytearray(gmcan.create_volt_ascm_launch(0)[1])
+          data[pos] += 1
+          data[5] = gmcan.pedal_crc(data)
+          self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x200, 0, bytes(data))))
+        self.assertTrue(self.safety.safety_tx_hook(volt))
+        self.assertFalse(self.safety.safety_tx_hook(self.pedal(idx=1)))
+        sample(605, 304)
+        for _ in range(3):
+          sample()
+        self.neutral_pair(1)
+        self.assertFalse(self.safety.safety_tx_hook(self.packet(gmcan.create_volt_ascm_launch(1))))
+
+  def test_volt_ascm_low_first_launch_withdrawal(self):
+    if self.release:
+      self.skipTest("Active Volt interceptor profiles are DEBUG-only")
+    for changes in ({'speed': 11}, {'right': 11}, {'speed': 35}, {'acc': 1}, {'acc': 3}, {'main': False}, {'gas': True},
+                    {'brake': True}, {'gear': 2}, {'regen': True}, {'sensor': False}):
+      with self.subTest(changes=changes):
+        self.init(0xE403)
+        for i in range(3):
+          data = bytearray([1, 54, 2, 86, i, 0])
+          data[5] = gmcan.pedal_crc(data)
+          self.rx(0x201, data)
+        self.observations(sensor=False)
+        self.safety.set_controls_allowed(True)
+        volt = self.packet(gmcan.create_volt_ascm_launch(0))
+        self.assertFalse(self.safety.safety_tx_hook(volt))
+        self.neutral_pair()
+        if 'sensor' in changes:
+          self.safety.set_timer(self.now + 101_000)
+        else:
+          self.observations(sensor=False, **changes)
+        self.assertFalse(self.safety.safety_tx_hook(volt))
+
+  def test_volt_sascm_echo_needs_recent_native_launch_and_physical_rest(self):
+    if self.release:
+      self.skipTest("Active Volt interceptor profiles are DEBUG-only")
+
+    def sample(first=310, second=598):
+      data = first.to_bytes(2, 'big') + second.to_bytes(2, 'big') + bytes([self.sensor_counter % 16])
+      self.sensor_counter += 1
+      self.rx(0x201, data + bytes([gmcan.pedal_crc(data)]))
+
+    for case in ('echo', 'no_response', 'missing_sascm', 'other_word', 'driver', 'light', 'stale', 'level', 'motion',
+                 'brake', 'regen', 'cancel', 'missing_pair', 'acc_off', 'bad_sensor', 'no_permission'):
+      with self.subTest(case=case):
+        self.init(0xE423 if case == 'other_word' else 0xE403)
+        for _ in range(3):
+          sample()
+        self.observations(sensor=False)
+        self.engage()
+        count = {'echo': 33, 'no_response': 3}.get(case, 1)
+        for i in range(count + 1):
+          idx = i % 4
+          self.now += 40_000
+          self.safety.set_timer(self.now)
+          if case != 'missing_sascm':
+            self.rx(0x2FF, bytes([1, 0, 0, 0]))
+          sample()
+          level = 0 if i == 0 or case == 'no_response' else 22 if case == 'level' else 20
+          self.rx(0x1C4, bytes([0, 128, 0, 0, 0, level, 0, 0]))
+          if i > 0:
+            self.assertEqual(self.safety.get_gas_pressed_prev(), case in ('missing_sascm', 'other_word', 'level'))
+          if i == count and case == 'missing_pair':
+            self.assertTrue(self.safety.safety_tx_hook(self.gas(idx=idx)))
+          elif i == count and case == 'acc_off':
+            self.assertTrue(self.safety.safety_tx_hook(self.gas(idx=idx, enabled=False)))
+            self.assertTrue(self.safety.safety_tx_hook(self.brake(idx=idx)))
+          else:
+            self.neutral_pair(idx)
+          if i == count:
+            if case == 'driver':
+              sample(420, 815)
+            elif case == 'light':
+              sample(325, 625)
+            elif case == 'stale':
+              self.safety.set_timer(self.now + 20001)
+            elif case == 'motion':
+              self.rx(0x34A, bytes([0, 0, 0, 11, 0]))
+            elif case == 'brake':
+              self.rx(0xC9, bytes([0, 0, 0, 32, 0, 1, 0, 0]))
+            elif case == 'regen':
+              self.rx(0xBD, bytes([0x20]) + bytes(6))
+            elif case == 'cancel':
+              self.rx(0x1E1, bytes([0, 0, 0, 0, 0, 0x60, 0]))
+            elif case == 'bad_sensor':
+              self.rx(0x201, bytes(6))
+            elif case == 'no_permission':
+              self.safety.set_controls_allowed(False)
+          self.assertEqual(self.safety.safety_tx_hook(self.packet(gmcan.create_volt_ascm_launch(idx))), i < count, i)
+          if i < count:
+            self.assertFalse(self.safety.safety_tx_hook(self.gas(1, idx)))
+            self.assertFalse(self.safety.safety_tx_hook(self.brake(1, idx)))
+          else:
+            self.assertTrue(self.safety.safety_tx_hook(self.pedal(0, idx)))
+          if i < count - 1:
+            self.observations(sensor=False)
+            self.now -= 10_000
 
   def test_adc_fault_crc_and_pedal_ceiling(self):
     if self.release:

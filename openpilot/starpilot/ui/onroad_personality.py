@@ -23,6 +23,8 @@ class PersonalityWidget:
     self.reset()
 
   def reset(self) -> None:
+    self._gap_key = self._gap_start = None
+    self._gap_levels = (0., 0., 0.)
     self._personality = None
     self._personality_changed_time = -HIGHLIGHT_TIME
     self._alpha_filter.x = 0.0
@@ -37,7 +39,7 @@ class PersonalityWidget:
     self._distance = [(art(f'distance_{i}', w, h), art(f'distance_{i}_green', w + 28, h + 28))
                       for i, w, h in ((1, 32, 7), (2, 40, 9), (3, 48, 11))]
 
-  def render(self, state: OnroadState) -> None:
+  def render(self, state: OnroadState, *, art_scale: float = 1.) -> None:
     profile = self.fonts.profile if self.fonts is not None else Profile.COMPACT
     bounds = personality_bounds(profile, state)
     routine = state.alert.size == AlertSize.NONE or is_lane_change_notice(state.alert)
@@ -47,8 +49,20 @@ class PersonalityWidget:
     width, height = right - left, bottom - top
     rect = rl.Rectangle(left, top, width, height)
     draw_widget_frame(rect, state.customization, profile, 'following_distance')
-    self.draw(rect, personality=state.personality, has_lead=state.lead_detected, longitudinal_active=state.cruise_active,
-              traffic_mode=state.traffic_selected or state.traffic_mode, gas_override=state.gas_pressed_override, visible=routine)
+    if state.stock_cruise_active or state.stock_cruise_configured:
+      self.reset()
+      if routine:
+        texture = gui_app.texture('icons_mici/longitudinal/speed_dial.png')
+        self._draw_centered((texture, 56, 48), rect, 126, 0.9 if state.stock_cruise_active else 0.32)
+      return
+    if art_scale != 1.:
+      # Only scale the artwork. Keep the gesture bounds and widget frame fixed.
+      rect = rl.Rectangle(left + width * (1 - art_scale) / 2, top + height * (1 - art_scale) / 2,
+                          width * art_scale, height * art_scale)
+    driver_feedback = profile == Profile.LARGE or state.appearance.wheel_pedal_feedback
+    self.draw(rect, personality=state.personality, has_lead=state.lead_detected,
+              longitudinal_active=state.cruise_active, traffic_mode=state.traffic_selected or state.traffic_mode,
+              gas_override=state.gas_pressed_override and driver_feedback, visible=routine)
 
   def draw(self, rect: rl.Rectangle, *, personality: int, has_lead: bool, longitudinal_active: bool,
            traffic_mode: bool = False, gas_override: bool = False, visible: bool = True, fit: bool = True) -> None:
@@ -73,8 +87,24 @@ class PersonalityWidget:
     highlight = now - self._personality_changed_time < HIGHLIGHT_TIME
     blink = 0.35 / 0.9 if gas_override and longitudinal_active and not traffic_mode and now % 0.375 > 0.1875 else 1.0
     count = 1 if traffic_mode else personality + 1
+    compact = self.fonts is not None and self.fonts.profile == Profile.COMPACT
+    if compact:
+      if count != self._gap_key:
+        self._gap_origin = self._gap_levels
+        self._gap_start = now if visible and self._gap_key is not None else None
+        self._gap_key = count
+        self._gap_target = tuple(float(i < count) for i in range(3))
+      if self._gap_start is not None:
+        p = min(1., (now - self._gap_start) / .36)
+        if p == 1 or not visible:
+          self._gap_start = None
+        else:
+          t = p*p*(3-2*p)
+          self._gap_levels = tuple(a + (b-a)*t for a,b in zip(self._gap_origin, self._gap_target, strict=True))
+      if self._gap_start is None:
+        self._gap_levels = self._gap_target
     for i, ((white, green), y, (active_f, green_f)) in enumerate(zip(self._distance, (122, 136, 152), self._distance_filters, strict=True)):
-      active = active_f.update(float(i < count))
+      active = self._gap_levels[i] if compact else active_f.update(float(i < count))
       green_alpha = green_f.update(float(highlight and i == count - 1 and not traffic_mode))
       color = (200, 32, 48) if traffic_mode and i < count else (255, 255, 255)
       self._draw_centered(white, rect, y, (0.35 * (1 - active) + 0.9 * (active - green_alpha) * blink) * alpha, color, fit=fit)
@@ -84,7 +114,7 @@ class PersonalityWidget:
   def _draw_centered(art, rect: rl.Rectangle, y: float, alpha: float,
                      color: tuple[int, int, int] = (255, 255, 255), *, fit: bool = True) -> None:
     texture, width, height = art
-    opacity = round(255 * alpha)
+    opacity = max(0, min(255, round(255 * alpha)))
     if opacity == 0:
       return
     padding = rect.width / 15

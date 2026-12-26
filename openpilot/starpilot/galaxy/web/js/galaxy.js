@@ -7,11 +7,20 @@ import { CompanionUpdates } from './companion-updates.js'
 export const GalaxyPage = {
   name: 'GalaxyPage',
   components: { WikiHelp, AppStoreLinks, InstallApp, RemoteAccess, CompanionUpdates },
-  props: { mode: { type: String, required: true }, unauthorized: { type: Function, required: true } },
+  props: {
+    mode: { type: String, required: true }, unauthorized: { type: Function, required: true },
+    go: { type: Function, default: path => { location.hash = path } },
+  },
   data: () => ({ url: '' }),
   template: `<div class="gx-settings gx-tunnel">
-    <header class="gx-settings__header gx-page-header"><div><h2>Galaxy Access & Install</h2>
-      <p>Set up your link, then choose how to open Galaxy.</p></div><WikiHelp /></header>
+    <header class="gx-settings__header gx-page-header">
+      <div><h1>Galaxy Access &amp; App</h1><p>Set up remote access and install the app.</p></div>
+      <div class="gx-actions">
+        <button type="button" class="gx-btn gx-btn--tonal" @click="go('/logs/help')">Get help</button>
+        <WikiHelp />
+      </div>
+    </header>
+
     <ol class="gx-steps">
       <RemoteAccess title="Set up remote access" :mode="mode" :unauthorized="unauthorized" @link="url = $event" />
       <li class="gx-card gx-step" aria-label="Get the app">
@@ -19,13 +28,10 @@ export const GalaxyPage = {
           <div><h3>Get the app</h3><p>Choose the phone app or install Galaxy in your browser.</p></div></div>
         <div class="gx-step__body">
           <AppStoreLinks><InstallApp :url="url" /></AppStoreLinks>
-          <p>Connect through your Firestar Link, nearby Wi-Fi, or Bluetooth.</p>
+          <p class="gx-note">Connect through your Firestar Link, nearby Wi-Fi, or Bluetooth.</p>
           <CompanionUpdates :mode="mode" :unauthorized="unauthorized" />
         </div>
       </li>
     </ol>
-    <section class="gx-card gx-panel gx-stack"><div class="gx-section__header"><i class="bi bi-wifi" aria-hidden="true"></i><span class="gx-section__title">Galaxy Wi-Fi Hotspot</span></div>
-      <p>The hotspot, preferred Wi-Fi networks and cellular data are on the Networks page.</p>
-      <div class="gx-actions"><a class="gx-btn gx-btn--tonal" href="#/networks">Open Networks</a></div></section>
   </div>`,
 }

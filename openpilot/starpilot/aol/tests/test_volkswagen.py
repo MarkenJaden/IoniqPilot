@@ -42,6 +42,11 @@ def test_factory_exact_marked_words_and_stock_long_separation(identity, manual, 
     assert long_cp.safetyConfigs[0].safetyParam == (25 if manual else 9)
     assert native_matches_cp(long_cp, 15, 25 if manual else 9)
     assert long_cp.openpilotLongitudinalControl and not long_cp.pcmCruise
+    assert params(identity, manual, alpha=True, gateway=True).safetyConfigs[0].safetyParam == 1
+    # Recorded routes from the gateway isolation trial still need to replay.
+    legacy = structs.CarParams(**long_cp.to_dict())
+    legacy.safetyConfigs[0].safetyParam |= 0x40
+    assert native_matches_cp(legacy, 15, 0x59 if manual else 0x49)
   for field, bad in (("passive", True), ("dashcamOnly", True), ("notCar", True), ("flags", 1 << 20),
                      ("alternativeExperience", 33), ("transmissionType", structs.CarParams.TransmissionType.unknown)):
     altered = structs.CarParams(**cp.to_dict())

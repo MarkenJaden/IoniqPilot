@@ -1,11 +1,16 @@
 import assert from "node:assert/strict"
-import { ModelStatusFeed, ModelManagerFeed, ModelsPage, modelActionAllowed, fitsModelProfile, formatRate, formatEta, describeProgress } from "../web/js/models.js"
+import { ModelStatusFeed, ModelManagerFeed, ModelsPage, modelActionAllowed, fitsModelProfile, formatRate, formatEta, describeProgress, hardwareText, hardwareIcon, jetsonStatus, jetsonButtonText, jetsonProgress } from "../web/js/models.js"
+
+assert.equal((ModelsPage.template.match(/v-for="note in metaNotes\(m\)"/g) || []).length, 2)
+assert.doesNotMatch(ModelsPage.template, />Community Favorite<|>Upstream Master</)
+assert.deepEqual(ModelsPage.methods.metaNotes({ builtin: true, communityFavorite: true, upstreamMaster: true }).map(note => note.label), ["Built-in", "Community favorite", "Upstream master"])
+assert.match(ModelsPage.template, /v-if="m\.downloadAvailable && !m\.installed" class="gx-model-item__note">\{\{ fileSizeText\(m\) \}\}/)
 
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve() }
-function fixture() {
+function fixture(bluetooth = false) {
   const requests = [], states = [], timers = new Map()
   let now = 0, nextTimer = 0, unauthorized = 0
-  const feed = new ModelStatusFeed({ publish: (state) => states.push(state), unauthorized: () => { unauthorized++ },
+  const feed = new ModelStatusFeed({ bluetooth, publish: (state) => states.push(state), unauthorized: () => { unauthorized++ },
     fetcher: (url, options) => new Promise((resolve) => requests.push({ url, signal: options.signal, resolve })),
     later: (fn, ms) => { timers.set(++nextTimer, { fn, due: now + ms }); return nextTimer },
     cancel: (id) => timers.delete(id) })
@@ -39,7 +44,9 @@ assert.equal(normal.states.at(-1).data.health, "active")
 normal.advance(1000)
 assert.equal(normal.requests.length, 2)
 assert.equal(normal.states.at(-1).data.health, "active")
-normal.advance(500) // stalled next request cannot preserve old active status
+normal.advance(500) // one slow reply keeps the reading up
+assert.equal(normal.states.at(-1).data.health, "active")
+normal.advance(2500) // stalled next request cannot preserve old active status
 assert.equal(normal.states.at(-1).status, "stale")
 assert.equal(normal.states.at(-1).data, null)
 assert.equal(normal.states.at(-1).error, "")
@@ -47,6 +54,40 @@ normal.feed.stop()
 await normal.reply(1, payload)
 assert.equal(normal.states.at(-1).status, "idle")
 assert.equal(normal.timers.size, 0)
+
+// Bluetooth polls less often and tolerates slow replies.
+const slow = fixture(true)
+slow.feed.start()
+await slow.reply(0, payload)
+slow.advance(3999)
+assert.equal(slow.requests.length, 1)
+slow.advance(1)
+assert.equal(slow.requests.length, 2)
+slow.advance(5000)
+assert.equal(slow.states.at(-1).data.health, "active")
+assert.equal(slow.requests[1].signal.aborted, false)
+await slow.reply(1, payload)
+assert.equal(slow.states.at(-1).status, "ready")
+slow.advance(4000 + 15000)
+assert.equal(slow.requests[2].signal.aborted, true)
+assert.notEqual(slow.states.at(-1).status, "ready")
+slow.feed.stop()
+
+// one failed poll keeps an in-date reading until it expires
+const blip = fixture()
+blip.feed.start()
+await blip.reply(0, payload)
+blip.advance(1000)
+await blip.reply(1, {}, 500)
+assert.equal(blip.states.at(-1).data.health, "active")
+blip.advance(1000)
+await blip.reply(2, payload)
+assert.equal(blip.states.at(-1).status, "ready")
+blip.advance(1000)
+await blip.reply(3, {}, 500)
+blip.advance(3000)
+assert.equal(blip.states.at(-1).status, "stale")
+blip.feed.stop()
 
 const late = fixture()
 late.feed.start()
@@ -98,7 +139,7 @@ globalThis.document = priorDocument
 
 assert.match(ModelsPage.template, /offline preview/)
 assert.match(ModelsPage.template, /Active Small/)
-assert.match(ModelsPage.template, /\{\{ bigNoneLabel \}\}/)
+assert.equal(ModelsPage.computed.activeBigLabel.call({ activeBigModel: "", models: [], bigNoneLabel: "None" }), "None")
 // the manager words no Active Big; under Jetlink, the Jetlink app's choice
 const noneLabel = (status) => ModelsPage.computed.bigNoneLabel.call({ status })
 assert.equal(noneLabel({}), "None — always use Active Small")
@@ -252,8 +293,14 @@ console.log('Randomizer and exclusion interactions passed')
 
 assert.match(ModelsPage.template, /Selections apply next onroad cycle/)
 assert.doesNotMatch(ModelsPage.template, /Onroad: switching/)
-// Active Small, Active Big summary items, and the Laboratory pair's lateral and longitudinal pickers
-assert.equal((ModelsPage.template.match(/class="gx-model-control[\s"]/g) || []).length, 4)
+// the Laboratory pair's lateral and longitudinal pickers; a single model shows one row, not a pair
+assert.equal((ModelsPage.template.match(/class="gx-model-control[\s"]/g) || []).length, 2)
+assert.equal((ModelsPage.template.match(/class="gx-model-summary-item"/g) || []).length, 2)
+assert.match(ModelsPage.template, /v-if="activeBigModel && bigDrives"[^>]*>Clear Big</, "Clear Big sits on the row that shows the Big model")
+const bigDrives = (status, activeBigModel = 'big') => ModelsPage.computed.bigDrives.call({ status, activeBigModel, pendingChoice: null })
+assert.deepEqual([bigDrives({ gpuAvailable: true }), bigDrives({ jetlinkBig: true }), bigDrives({}), bigDrives({ gpuAvailable: true }, '')], [true, true, false, false])
+const driving = (state) => ModelsPage.computed.drivingStatus.call({ status: {}, activeSmallModel: 'small', ...state })?.label
+assert.deepEqual([driving({}), driving({ pendingNextStart: true }), driving({ laboratoryEnabled: true }), driving({ activeSmallModel: '' })], ['Active', 'Next start', 'Fallback', undefined])
 // the library tab is only a view: every model is one tap away, and a sleeping GPU never hides anything
 assert.equal(ModelsPage.data().tab, 'both')
 assert.equal(ModelsPage.computed.libraryTab.call({ tab: 'gpu' }), 'gpu')
@@ -266,6 +313,39 @@ assert.deepEqual(ModelsPage.computed.sorted.call(view).map(m => m.value), ['b'])
 assert.deepEqual(ModelsPage.computed.sorted.call({ ...view, libraryTab: 'comma' }).map(m => m.value), ['a'])
 assert.deepEqual(ModelsPage.computed.sorted.call({ ...view, libraryTab: 'both' }).map(m => m.value), ['a', 'b'])
 assert.equal(modelActionAllowed(managerPayload, 'setup'), false)
+
+// big models split by hardware: Chestnut builds and models a Jetson can run, both always listed
+const jet = { sha256: 'e'.repeat(64), size: 766e6, where: 'download' }
+const bigModels = [{ value: 'small', label: 'Small', requiresGpu: false },
+  { value: 'impala', label: 'Impala', requiresGpu: true, chestnut: true },
+  { value: 'chestnut', label: 'Chestnut only', requiresGpu: true, chestnut: true },
+  { value: 'jetlink:1', label: 'Impala Model', requiresGpu: true, chestnut: false, jetson: jet, jetsonOnly: true }]
+const bigView = { ...view, models: bigModels, libraryTab: 'gpu' }
+assert.deepEqual(ModelsPage.computed.sorted.call({ ...bigView, bigTab: 'chestnut' }).map(m => m.value), ['chestnut', 'impala'])
+assert.deepEqual(ModelsPage.computed.sorted.call({ ...bigView, bigTab: 'jetson' }).map(m => m.value), ['jetlink:1'])
+assert.deepEqual(ModelsPage.computed.bigTabs.call({ models: bigModels }).map(t => [t.id, t.count]), [['chestnut', 2], ['jetson', 1]])
+assert.equal(ModelsPage.computed.bigTab.call({ bigView: '', status: { bigTarget: 'jetlink' } }), 'jetson')
+assert.equal(ModelsPage.computed.bigTab.call({ bigView: '', status: { bigTarget: 'none' } }), 'chestnut')
+assert.equal(ModelsPage.computed.bigTab.call({ bigView: 'chestnut', status: { bigTarget: 'jetlink' } }), 'chestnut')
+assert.deepEqual(bigModels.map(hardwareText), ['On-device', 'Chestnut', 'Chestnut', 'Jetson'])
+assert.equal(jetsonButtonText({ jetson: jet }), 'Use on Jetson · 766.0 MB')
+assert.equal(jetsonButtonText({ jetson: { ...jet, where: 'jetson' } }), 'Use on Jetson')
+assert.deepEqual(jetsonProgress({ code: 'upload', frac: 0.25, args: { got_mb: 191, total_mb: 766 } }), { percent: 25, label: 'Sending to Jetson · 25%', title: '191 of 766 MB' })
+assert.deepEqual(jetsonProgress({ code: 'downloading', frac: 0.5, args: { got_mb: 383, total_mb: 766 } }), { percent: 50, label: 'Downloading · 50%', title: '383 of 766 MB' })
+assert.deepEqual(jetsonProgress({ code: 'build', frac: 0.4, msg: 'about 2 min left' }), { percent: 40, label: 'Building · about 2 min left', title: 'about 2 min left' })
+assert.equal(jetsonProgress({ code: 'engine_ready', frac: 1 }), null)
+assert.equal(jetsonProgress(null), null)
+const moving = { status: { jetlinkBig: true, jetlink: { progressDetail: { code: 'upload', frac: 0.1 } } }, activeBigModel: 'jetlink:1' }
+assert.equal(ModelsPage.methods.jetsonMoving.call(moving, { value: 'jetlink:1', jetson: jet }).label, 'Sending to Jetson · 10%')
+assert.equal(ModelsPage.methods.jetsonMoving.call(moving, { value: 'jetlink:2', jetson: jet }), null)
+assert.equal(ModelsPage.methods.jetsonWaiting.call(moving, { value: 'jetlink:1', jetson: jet }), true)
+assert.equal(ModelsPage.methods.jetsonWaiting.call(moving, { value: 'jetlink:1', jetson: { ...jet, where: 'jetson' } }), false)
+assert.equal(ModelsPage.methods.jetsonWaiting.call(moving, { value: 'jetlink:2', jetson: jet }), false)
+assert.deepEqual(bigModels.map(hardwareIcon), ['bi-cpu', 'bi-gpu-card', 'bi-gpu-card', 'bi-motherboard'])
+assert.equal(jetsonStatus({ jetson: { ...jet, where: 'comma' } }), 'Already on the comma')
+assert.equal(jetsonStatus({ jetson: { ...jet, where: 'jetson' } }), 'Built on the Jetson')
+assert.deepEqual(bigModels.map(m => ModelsPage.methods.jetsonView(m)), [false, false, false, true])
+assert.match(ModelsPage.computed.bigNote.call({ libraryTab: 'gpu', bigTab: 'jetson', models: bigModels.slice(0, 3), status: {} }), /isn't on the comma yet/)
 
 // download progress: bytes when the backend sends them, the old text line otherwise
 assert.equal(formatRate(6.4e6), '6.4 MB/s')
@@ -357,7 +437,7 @@ linkManagement.manager.stop()
 const liveLink = managerFixture()
 liveLink.manager.start()
 await liveLink.reply(0, { ...managerPayload, ...jetlinkView, jetlink: { mode: "usb", active: true, state: "active" } })
-const executionExpiry = [...liveLink.timers.values()].find(timer => timer.ms === 1500)
+const executionExpiry = [...liveLink.timers.values()].find(timer => timer.ms === 4000)
 assert.ok(executionExpiry)
 executionExpiry.fn()
 assert.equal(liveLink.manager.data.jetlink.active, false)
@@ -367,6 +447,7 @@ liveLink.manager.stop()
 assert.ok(ModelsPage.template.includes('href="https://github.com/StarPilotHQ/StarPilot/blob/testing/openpilot/starpilot/models/JETLINK.md"'), "Jetlink setup guide points at testing")
 
 const refreshingCatalog = { ...managerPayload, downloading: true, refreshing: true }
+assert.match(ModelsPage.template, /v-if="status\.downloading && !status\.refreshing"[^>]*gx-btn--danger/, "checking for new models is not a download to cancel")
 assert.equal(modelActionAllowed(refreshingCatalog, "select-small", small), true)
 assert.equal(modelActionAllowed(refreshingCatalog, "select-big", big), true)
 assert.equal(modelActionAllowed(refreshingCatalog, "select-big", missing), false)
@@ -385,7 +466,7 @@ for (const value of ["spz_polaris_r3a", "spz_polaris_r3b"]) assert.equal(ModelsP
 assert.equal(ModelsPage.methods.isPolaris({value: "spz_polaris_r3a_copy"}), false)
 assert.equal(ModelsPage.methods.isPolaris(null), false)
 assert.match(ModelsPage.template, /gx-model-card--polaris.*isPolaris\(m\)/)
-assert.match(ModelsPage.template, /v-if="isPolaris\(m\)" class="gx-chip gx-polaris-badge"/)
+assert.match(ModelsPage.template, /v-if="isPolaris\(m\)" class="gx-pill gx-polaris-badge"/)
 assert.match(ModelsPage.template, /aria-label="About Polaris models"/)
 
 for (const label of ["Polaris R3 A ⚠️🧪", "Polaris R3 B ⚠️🧪", "Polaris R3 A", "Polaris R3 B 🚀"]) {
@@ -420,7 +501,7 @@ assert.equal(ModelsPage.template.match(/v-if="pendingNextStart"> · saved change
   assert.equal(matchesSearch(row, 'tr series v8'), true)
   assert.equal(matchesSearch(row, 'v9'), false)
 
-  assert.match(ModelsPage.template, /<ul v-else class="gx-model-list" aria-label="Models">/)
+  assert.match(ModelsPage.template, /<ul v-else class="gx-model-list gx-list" aria-label="Models">/)
   assert.match(ModelsPage.template, /placeholder="Search models…"/)
   assert.deepEqual([true, false, undefined].map(requiresGpu => hardwareTag({ requiresGpu }).tone), ["egpu", "small", "unknown"])
 
@@ -533,3 +614,26 @@ for (const key of ["sortMode", "userFilter", "communityFilter", "tab", "pairable
 }
 assert.match(ModelsPage.template, /v-for="m in visibleModels"/)
 assert.match(ModelsPage.template, /:aria-expanded="showAllModels"/)
+
+{
+  const jetsonFeed = managerFixture()
+  const jetRow = { value: 'jetlink:1', label: 'Lebowski', requiresGpu: true, jetsonOnly: true, jetson: { sha256: 'a'.repeat(64), size: 1, where: 'download' } }
+  jetsonFeed.manager.start()
+  await jetsonFeed.reply(0, { ...managerPayload, jetsonModels: [jetRow], userFavorites: ['kept'] })
+  const favorite = jetsonFeed.manager.action('favorite', jetRow)
+  const sent = jetsonFeed.requests.find(r => r.url === './api/models/preferences')
+  assert.ok(sent, 'a Jetson row reaches the comma')
+  assert.deepEqual(JSON.parse(sent.options.body).userFavorites, ['kept', 'jetlink:1'])
+  sent.resolve({ ok: true, status: 200, json: async () => ({ message: 'saved' }) })
+  await flush()
+  jetsonFeed.manager.stop?.()
+  void favorite
+}
+console.log('Jetson rows reach the comma')
+
+for (const danger of [true, false]) {
+  const focused = []
+  const dialogPage = { $nextTick: run => run(), $refs: { cancelButton: { focus: () => focused.push("cancel") }, confirmButton: { focus: () => focused.push("confirm") } } }
+  ModelsPage.methods.confirmAction.call(dialogPage, { title: "Delete Model", danger })
+  assert.deepEqual(focused, [danger ? "cancel" : "confirm"], "a destructive dialog starts on Cancel")
+}

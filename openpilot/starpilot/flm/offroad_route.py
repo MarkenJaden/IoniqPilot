@@ -247,6 +247,19 @@ def _reading_progress(callback, phase, completed, total):
       pass  # Optional display reporting cannot invalidate original recording evidence.
 
 
+def completion_clock_valid(end, clock, previous):
+  age = end - clock[0]
+  if age <= 10_000_000_000:
+    return age >= 0
+  # timed sleeps 10 s after GPS and can spend another 1.2 s reading the car clock.
+  # Accept bounded scheduling jitter only with two consistent original clock samples.
+  if previous is None or age > 12_000_000_000:
+    return False
+  elapsed = clock[0] - previous[0]
+  return (0 < previous[0] and 9_000_000_000 <= elapsed <= 12_000_000_000 and
+          abs(clock[1] - previous[1] - elapsed) <= 100_000_000)
+
+
 @route_reader
 def walk_completed_route(root, route, *, permitted, consume, on_progress=None):
   """Process complete segments one at a time, then revalidate all source identities.
@@ -268,28 +281,27 @@ def walk_completed_route(root, route, *, permitted, consume, on_progress=None):
   cp_hash = None
   source_start = None
   source_end = 0
-  last_clock = None
+  previous_clock = last_clock = None
   contexts = set()
   ended = False
 
   def allowed():
     return permitted() and time.monotonic() - started <= MAX_ANALYSIS_SECONDS
 
+  _reading_progress(on_progress, 'reading', 0, len(names))
   if len(names) > 1:
     # Prove the ending before spending a full pass on a recording that can only be reviewed in part.
-    _reading_progress(on_progress, 'reading', 0, len(names))
     with _closed_source(root, names[-1], route['segments'][-1]['files'], allowed, prefer_rlog=True) as (tail, codec, current, _):
       endings = decode_full_rlog_segment(tail, codec, cancelled=lambda: not allowed(), retain=frozenset({'sentinel'}))
       if not current() or not allowed():
         raise RouteInputCancelled('Original ending changed or parked permission was lost')
       if not any(str(event.sentinel.type) == 'endOfRoute' for event in endings):
-        raise ValueError('Incomplete original drive or missing vehicle identity')
+        raise ValueError('Original drive-end marker is missing')
     del tail, endings
 
   for number, name in enumerate(names):
     if not allowed():
       raise ValueError('Parked analysis cancelled')
-    _reading_progress(on_progress, 'reading', number, len(names))
     expected = route['segments'][number]['files']
     with _closed_source(root, name, expected, allowed, prefer_rlog=True) as (raw, codec, current, revision):
       total += len(raw)
@@ -315,7 +327,7 @@ def walk_completed_route(root, route, *, permitted, consume, on_progress=None):
           if value.version == 1:
             contexts.add((str(value.controllerMode), str(value.controllerRevision), str(value.baselineRevision)))
         elif kind == 'clocks' and event.valid and int(event.clocks.wallTimeNanos) > 946684800_000_000_000:
-          last_clock = (stamp, int(event.clocks.wallTimeNanos))
+          previous_clock, last_clock = last_clock, (stamp, int(event.clocks.wallTimeNanos))
         elif kind == 'sentinel' and str(event.sentinel.type) == 'endOfRoute':
           if number != len(names) - 1:
             raise ValueError('Route ended before its final original segment')
@@ -327,9 +339,11 @@ def walk_completed_route(root, route, *, permitted, consume, on_progress=None):
       revisions.append(revision)
       _reading_progress(on_progress, 'reading', number + 1, len(names))
   _reading_progress(on_progress, 'verifying', len(receipts), len(names))
-  if not ended or cp_hash is None or source_start is None or not source_start < source_end:
-    raise ValueError('Incomplete original drive or missing vehicle identity')
-  if last_clock is None or not 0 <= source_end - last_clock[0] <= 10_000_000_000:
+  if not ended:
+    raise ValueError('Original drive-end marker is missing')
+  if cp_hash is None or source_start is None or not source_start < source_end:
+    raise ValueError('Original recorded vehicle identity or timestamps are missing')
+  if last_clock is None or not completion_clock_valid(source_end, last_clock, previous_clock):
     raise ValueError('Original completion wall-clock evidence unavailable')
   if set(names) != _route_names(root, route_id, allowed):
     raise ValueError('Route changed after analysis')
@@ -341,3 +355,21 @@ def walk_completed_route(root, route, *, permitted, consume, on_progress=None):
     raise ValueError('Parked authority lost before completing receipt')
   digest = hashlib.sha256(json.dumps((route_id, receipts), separators=(',', ':')).encode()).hexdigest()
   return RouteReceipt(route_id, digest, tuple(receipts), cp_hash, source_start, source_end, last_clock[1], tuple(sorted(contexts)))
+
+@route_reader
+def verify_completed_source(root, route, *, receipt, permitted):
+  """Bind a reused in-memory assessment to the same original files without decoding."""
+  root = Path(root)
+  route_id, names = _selected(route)
+  if (type(receipt) is not RouteReceipt or route_id != receipt.route_id
+      or names != [row[0] for row in receipt.segments] or set(names) != _route_names(root, route_id, permitted)):
+    raise ValueError('Original route changed before evidence refresh')
+  revisions = source_revisions(root, route)
+  for entry, (name, digest, size) in zip(route['segments'], receipt.segments, strict=True):
+    with _closed_source(root, name, entry['files'], permitted, prefer_rlog=True) as (raw, _, current, _):
+      if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest or not current():
+        raise ValueError('Original recording changed before evidence refresh')
+  if source_revisions(root, route) != revisions or set(names) != _route_names(root, route_id, permitted):
+    raise ValueError('Original route changed during evidence refresh')
+  if not permitted():
+    raise RouteInputCancelled('Parked evidence refresh cancelled')

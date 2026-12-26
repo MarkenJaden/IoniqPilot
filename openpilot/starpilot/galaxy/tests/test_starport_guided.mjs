@@ -109,7 +109,8 @@ assert.equal(guidedState({ setup: null, runtime: running("rfcomm") }).show, fals
   assert.equal(guidedState({ setup, runtime: running("waiting_for_usb", { connection: "wired", setup_ladder: stuck }) }).canResetHandshake, false)
   const page = StarPortPage.template
   assert.match(page, /@reset-handshake="resetHandshake"/)
-  assert.match(page, /v-if="canResetHandshake"[^>]*@click="resetHandshake"/)
+  assert.match(page, /v-if="canResetHandshake"[\s\S]*?@click="resetHandshake"/)
+  assert.match(page, /<summary>Troubleshooting<\/summary>/, 'reset tools stay out of the main action row')
   const can = (over) => StarPortPage.computed.canResetHandshake.call({ wired: false, app: "", selected: { address: "A" }, runtime: { setup_ladder: stuck }, ...over })
   assert.equal(can({}), true)
   assert.equal(can({ selected: null }), false)
@@ -118,7 +119,7 @@ assert.equal(guidedState({ setup: null, runtime: running("rfcomm") }).show, fals
 
 // The component emits the page's actions and never invents state.
 {
-  assert.deepEqual(StarPortGuidedSetup.emits, ["choose-type", "choose-adapter", "choose-app", "use-car", "reset-handshake", "continue-ladder", "dismiss-suggestion", "done"])
+  assert.deepEqual(StarPortGuidedSetup.emits, ["choose-type", "choose-adapter", "choose-app", "use-car", "reset-handshake", "continue-ladder", "dismiss-suggestion", "pair-car", "done"])
   assert.match(StarPortGuidedSetup.template, /v-if="state\.canResetHandshake"[^>]*@click="\$emit\('reset-handshake'\)"/)
   const template = StarPortGuidedSetup.template
   assert.match(template, /\$emit\('choose-type', choice\.key\)/)
@@ -142,6 +143,10 @@ assert.equal(guidedState({ setup: null, runtime: running("rfcomm") }).show, fals
   const [path, options] = calls.find(([target]) => target.endsWith("/control"))
   assert.equal(path, "./api/starport/control")
   assert.deepEqual(JSON.parse(options.body), { action: "reset_handshake" })
+  calls.length = 0
+  assert.equal(await feed.control("reset_touch"), true)
+  assert.deepEqual(JSON.parse(calls.find(([target]) => target.endsWith("/control"))[1].body), { action: "reset_touch" })
+  assert.match(StarPortPage.template, /@click="resetTouch"[^>]*>[\s\S]*?Reset touch<\/button>/)
 }
 
 // Guided setup is the only setup path, including servers with a stale legacy flag.
@@ -167,17 +172,17 @@ console.log("StarPort guided setup: question, steps, candidates, live checklist,
 // The adapter's "connect your car in Bluetooth first" refusal becomes a step with a link, not a dead end.
 {
   const { BLUETOOTH_HINT } = await import("../web/js/starport-guided.js")
-  const refused = { running: false, state: "error", error: "Connect your paired car in Galaxy Bluetooth first to select it for this Android Auto adapter" }
+  const refused = { running: false, state: "error", error: "Pair your car too: this adapter needs the car paired with the comma. Tap Pair car in StarPort setup" }
   const state = guidedState({ setup, runtime: refused, carType: "adapter" })
   assert.equal(state.phase, "setup")      // the usual question and steps stay, with the action first
   assert.deepEqual(state.hint, BLUETOOTH_HINT)
-  assert.equal(BLUETOOTH_HINT.href, "#/bluetooth")
+  assert.equal(BLUETOOTH_HINT.label, "Pair car")
   const done = guidedState({ setup, runtime: refused, setupDone: true })
   assert.equal(done.phase, "bluetooth")   // even a finished setup shows the thing to fix
   assert.equal(guidedState({ setup, runtime: { running: false, state: "error", error: "something else" }, carType: "adapter" }).hint, null)
   const waiting = { running: true, state: "backoff", error: "Connecting to car: Waiting for the adapter to finish starting up" }
   assert.equal(guidedState({ setup, runtime: waiting, carType: "adapter" }).hint, null)  // AAWireless waits; it never asks for a car
-  assert.match(StarPortGuidedSetup.template, /state\.hint\.href/)
+  assert.match(StarPortGuidedSetup.template, /\$emit\('pair-car'\)/)
 }
 // A car-specific fix is only ever advice on the setup screen: shown when the daemon names one, never otherwise.
 {
@@ -207,7 +212,7 @@ console.log("StarPort guided setup: Bluetooth-first hint passed")
   assert.equal(labels({ carType: "usb" })[1], "Cable")
   assert.equal(labels({ carType: "app" })[1], "App")
   // Every phase carries them, including the Bluetooth-first refusal and a connection in progress.
-  for (const input of [{ runtime: running("rfcomm") }, { runtime: null }, { runtime: { running: false, error: "Connect your paired car in Galaxy Bluetooth first" }, setupDone: true }]) {
+  for (const input of [{ runtime: running("rfcomm") }, { runtime: null }, { runtime: { running: false, error: "Pair your car too" }, setupDone: true }]) {
     assert.equal(guidedState({ setup, ...input }).steps.length, 3)
   }
 }

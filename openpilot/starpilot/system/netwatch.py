@@ -219,6 +219,14 @@ def main() -> None:
   stop = threading.Event()
   signal.signal(signal.SIGTERM, lambda *_: stop.set())
   signal.signal(signal.SIGINT, lambda *_: stop.set())
+  from openpilot.common.params import Params
+  from openpilot.starpilot.galaxy.hotspot import INTERFACE as HOTSPOT_INTERFACE
+  from openpilot.starpilot.galaxy import network_prefs
+  from openpilot.starpilot.system import home_wifi
+  params = Params()
+  hotspot_up = Path(f'/sys/class/net/{HOTSPOT_INTERFACE}').exists
+  keeper = home_wifi.HomeWifiKeeper(lambda event, **fields: cloudlog.event(event, **fields),
+                                    move=lambda uuid: network_prefs.move_to(uuid, lambda: params.get_bool('IsOffroad')))
   watcher = Watcher()
   watcher.start()
   reconcile_at = 0.0
@@ -230,11 +238,15 @@ def main() -> None:
     if now >= reconcile_at:
       reconcile_at = now + 300
       try:
-        from openpilot.starpilot.galaxy import network_prefs
         network_prefs.apply_preference()  # newly saved networks pick up the Wi-Fi/cellular preference
       except Exception:
         cloudlog.exception('netwatch_preference_failed')
+    try:
+      home_wifi.tend(keeper, now, lambda: params.get_bool('IsOffroad'), hotspot_up, network_prefs.may_roam)
+    except Exception:
+      cloudlog.exception('home_wifi_failed')
     stop.wait(1.0)
+  keeper.close()
 
 
 if __name__ == '__main__':

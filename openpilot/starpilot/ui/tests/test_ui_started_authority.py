@@ -1,6 +1,7 @@
 """Exercise the actual UI owner with separately delivered hardware/Panda state."""
 
 from unittest.mock import MagicMock
+from openpilot.common.test import require_value
 from openpilot.cereal.messaging import SubMaster
 from types import SimpleNamespace as NS
 from typing import Any
@@ -33,7 +34,7 @@ def test_replay_messages_use_clock_sample_after_receipt():
   ui.sm.update = receive
   UIState.update(ui)
   assert ui.replay_sample.now_ns is not None
-  assert display_message(ui.sm, 'carControl', ui.replay_sample.now_ns).latActive
+  assert require_value(display_message(ui.sm, 'carControl', ui.replay_sample.now_ns)).latActive
   assert ui.sm.replay_sample is ui.replay_sample
   ui._reset_replay_state.assert_not_called()
 
@@ -115,6 +116,22 @@ def test_raw_ignition_delivery_does_not_reset_hardware_drive(raw):
   assert ui.engaged_edges == [(10, True), (13, False), (15, True)]
 
 
+def test_aol_override_does_not_change_cruise_status():
+  import time
+
+  ui, messages, _ = owner()
+  messages['selfdriveState'] = NS(enabled=False, state=log.SelfdriveState.OpenpilotState.overriding, personality='standard')
+  step(ui, messages, True, True)
+  ui.sm.updated['selfdriveState'] = ui.sm.valid['selfdriveState'] = ui.sm.alive['selfdriveState'] = True
+  ui.sm.recv_frame = {'selfdriveState': ui.sm.frame}
+  ui.sm.logMonoTime = {'selfdriveState': time.monotonic_ns()}
+  step(ui, messages, True, True)
+  assert ui.status == UIStatus.DISENGAGED and not ui.engaged_edges
+  messages['selfdriveState'].enabled = True
+  step(ui, messages, True, True)
+  assert ui.status == UIStatus.OVERRIDE
+
+
 def test_initial_offroad_publication_and_first_hardware_drive():
   ui, messages, transitions = owner()
   ui.sm.frame = 1
@@ -177,7 +194,7 @@ def test_epoch_reset_precedes_paused_primer_and_never_drains_socket():
   with patch('openpilot.selfdrive.ui.ui_state.messaging.drain_sock_raw') as drain:
     ui.update()
   drain.assert_not_called()
-  assert display_message(ui.sm, 'carControl', NOW, after_frame=ui.started_frame).latActive
+  assert require_value(display_message(ui.sm, 'carControl', NOW, after_frame=ui.started_frame)).latActive
   assert ui.sm.alive['carControl']
   assert not ui.aol_runtime
 
@@ -205,7 +222,7 @@ def test_straddled_epoch_withholds_frame_but_retains_new_paused_primer():
   assert not ui.sm.seen['carState']  # future stamp from the old timeline
   ui.update()
   assert ui.replay_sample.valid
-  assert display_message(ui.sm, 'carControl', NOW).latActive
+  assert require_value(display_message(ui.sm, 'carControl', NOW)).latActive
   assert ui.sm.alive['carControl']  # the paused primer remains logically current
 
 
@@ -298,7 +315,7 @@ def test_paused_primer_is_eligible_in_same_started_receive():
     ui._update_status()
   assert ui.started_frame == 9
   assert ui.status == UIStatus.ENGAGED
-  assert current_message(ui.sm, 'selfdriveState', NOW, after_frame=ui.started_frame).enabled
+  assert require_value(current_message(ui.sm, 'selfdriveState', NOW, after_frame=ui.started_frame)).enabled
 
 
 def test_replay_boot_time_camera_primer_retention_and_freshness():
@@ -317,7 +334,7 @@ def test_replay_boot_time_camera_primer_retention_and_freshness():
   assert ui.sm.alive['cabinCameraState']
   ui._reset_replay_state(retain_sample=sample)
   assert ui.sm.seen['cabinCameraState']
-  assert display_message(ui.sm, 'cabinCameraState', NOW).frameId == 42
+  assert require_value(display_message(ui.sm, 'cabinCameraState', NOW)).frameId == 42
   ui.sm.replay_sample = ClockSample(NOW, None, NOW, epoch=2, paused=True, valid=True)
   assert display_message(ui.sm, 'cabinCameraState', NOW) is None
 

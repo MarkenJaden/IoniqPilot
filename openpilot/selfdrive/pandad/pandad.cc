@@ -322,8 +322,16 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
+static bool parked_for_shutdown(cereal::CarState::Reader car, uint64_t timestamp, uint64_t now) {
+  const auto wheels = car.getWheelSpeeds();
+  return timestamp > 0 && timestamp <= now && now - timestamp <= 100000000ULL &&
+         car.getCanValid() && car.getGearShifter() == cereal::CarState::GearShifter::PARK &&
+         car.getStandstill() && car.getVEgoRaw() == 0.0f && car.getBrakePressed() && !car.getGasPressed() &&
+         wheels.getFl() == 0.0f && wheels.getFr() == 0.0f && wheels.getRl() == 0.0f && wheels.getRr() == 0.0f;
+}
+
 void process_panda_state(std::vector<Panda *> &pandas, PubMaster *pm, bool engaged, bool is_onroad,
-                         bool spoofing_started, AolPandaStateSnapshot *snapshot = nullptr) {
+                         bool spoofing_started, bool parked, AolPandaStateSnapshot *snapshot = nullptr) {
   if (snapshot) *snapshot = {};
   std::vector<std::string> connected_serials;
   for (Panda *p : pandas) {
@@ -361,7 +369,7 @@ void process_panda_state(std::vector<Panda *> &pandas, PubMaster *pm, bool engag
     }
 
     for (const auto &panda : pandas) {
-      panda->send_heartbeat(engaged);
+      panda->send_heartbeat(engaged, parked);
     }
   }
 }
@@ -458,12 +466,13 @@ void pandad_run(std::vector<Panda *> &pandas) {
   std::thread send_thread(can_send_thread, pandas, fake_send);
   hwmon_power.store(0);
   std::thread hardware_thread;
-  if (Hardware::get_device_type() == cereal::InitData::DeviceType::TICI) {
+  const bool comma_three = Hardware::get_device_type() == cereal::InitData::DeviceType::TICI;
+  if (comma_three) {
     hardware_thread = std::thread(hwmon_thread);
   }
 
   RateKeeper rk("pandad", 100);
-  SubMaster sm({"selfdriveState", "deviceState", "aolAxisState", "aolIntentWire"});
+  SubMaster sm({"selfdriveState", "deviceState", "carState", "aolAxisState", "aolIntentWire"});
   PubMaster pm({"can", "pandaStates", "peripheralState", "aolSafetyWire"});
   PandaSafety panda_safety(pandas);
   Panda *peripheral_panda = pandas[0];
@@ -474,10 +483,23 @@ void pandad_run(std::vector<Panda *> &pandas) {
   const AolProfileRegistry aol_registry{aol_profiles, std::size(aol_profiles)};
   AolAxisNegotiator aol_negotiator(aol_registry);
   VolkswagenManualAolStartupPoll vw_startup_poll;
+  bool retry_lightning_axis = false;
+  double last_can_publish_ms = 0.;
+  double last_debug_ms = 0.;
+  double last_gap_logged_ms = 0.;
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
   while (!do_exit) {
     if (!check_all_connected(pandas)) { break; }
+    const double can_started_ms = millis_since_boot();
     { can_recv(pandas, &pm); }
+    const double can_published_ms = millis_since_boot();
+    const double gap_ms = can_published_ms - last_can_publish_ms;
+    if (last_can_publish_ms > 0. && gap_ms >= 20. && can_published_ms - last_gap_logged_ms >= 1000.) {
+      LOGW("pandad CAN gap %.2f ms (receive %.2f ms, previous debug %.2f ms)",
+           gap_ms, can_published_ms - can_started_ms, last_debug_ms);
+      last_gap_logged_ms = can_published_ms;
+    }
+    last_can_publish_ms = can_published_ms;
 
     // Process peripheral state at 20 Hz
     if (rk.frame() % 5 == 0) {
@@ -485,7 +507,8 @@ void pandad_run(std::vector<Panda *> &pandas) {
     }
 
     // Process Panda state at 10 Hz, with one midpoint confirmation for pending manual MQB startup.
-    if (rk.frame() % 10 == 0 || vw_startup_poll.due(rk.frame())) {
+    if (rk.frame() % 10 == 0 || vw_startup_poll.due(rk.frame()) || retry_lightning_axis) {
+      const bool retrying_lightning_axis = std::exchange(retry_lightning_axis, false);
       sm.update(0);
       const bool ordinary_engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
       engaged = ordinary_engaged;
@@ -531,7 +554,10 @@ void pandad_run(std::vector<Panda *> &pandas) {
         engaged = engaged || (plan.request_mask & 0x3U) != 0U || plan.retain_lateral_arm;
       }
       AolPandaStateSnapshot inventory;
-      { process_panda_state(pandas, &pm, engaged, is_onroad, spoofing_started, &inventory); }
+      const bool parked = !engaged && is_onroad && !spoofing_started && sm.updated("carState") &&
+                          sm.allAliveAndValid({"carState", "selfdriveState", "deviceState"}) &&
+                          parked_for_shutdown(sm["carState"].getCarState(), sm["carState"].getLogMonoTime(), now_ns);
+      { process_panda_state(pandas, &pm, engaged, is_onroad, spoofing_started, parked, &inventory); }
       std::optional<aol_safety_health_t> aol_after;
       { aol_after = (aol_write_ok && panda_safety.aolOwner() == panda) ? panda->get_aol_safety_state() : std::nullopt; }
       if (aol_after && !panda_safety.aolStatusMatches(panda, *aol_after)) aol_after.reset();
@@ -541,6 +567,10 @@ void pandad_run(std::vector<Panda *> &pandas) {
           return !slot.safety_rx_checks_invalid && !slot.heartbeat_lost && slot.faults == 0U;
         });
       vw_startup_poll.observe(is_onroad, ordinary_engaged, healthy_inventory, plan, outcome);
+      // Keep the expired request withdrawn. Sample once on the next CAN tick
+      // so an already-arrived successor can negotiate without the 10 Hz wait.
+      retry_lightning_axis = !retrying_lightning_axis && is_onroad && ordinary_engaged && healthy_inventory &&
+          panda_safety.lightningCombinedAol() && ford_retry_combined_after_expiry(aol_status, axis_input, plan, outcome, now_ns);
       if (aol_runtime) {
         MessageBuilder axis_status_msg;
         auto axis_status_event = axis_status_msg.initEvent();
@@ -557,6 +587,8 @@ void pandad_run(std::vector<Panda *> &pandas) {
           status_current && reported_status && ((reported_status->permission_mask & 0x2U) != 0U),
           status_current && reported_status && ((reported_status->request_mask & 0x1U) != 0U),
           status_current && reported_status && ((reported_status->request_mask & 0x2U) != 0U), serial, outcome.session, inventory,
+          status_current && healthy_inventory && reported_status && reported_status->safety_mode == 10U &&
+              (reported_status->capability_flags & 0x4U) != 0U,
         };
         auto payload = encode_aol_safety_wire(fields);
         const bool wire_valid = status_current && !payload.empty();
@@ -576,10 +608,12 @@ void pandad_run(std::vector<Panda *> &pandas) {
       { send_peripheral_state(peripheral_panda, &pm); }
     }
 
-    // Forward logs from panda to cloudlog if available
+    // Debug reads share the CAN transport. Poll only in the remaining time before the next CAN tick.
+    const double debug_started_ms = millis_since_boot();
+    const double debug_deadline_ms = std::min(debug_started_ms + 2., rk.nextFrameTime() * 1000.);
     for (auto *panda : pandas) {
-      std::string log;
-      { log = panda->serial_read(); }
+      if (millis_since_boot() >= debug_deadline_ms) break;
+      const std::string log = panda->serial_read(debug_deadline_ms, comma_three);
       if (!log.empty()) {
         if (log.find("Register 0x") != std::string::npos) {
           // Log register divergent faults as errors
@@ -589,6 +623,7 @@ void pandad_run(std::vector<Panda *> &pandas) {
         }
       }
     }
+    last_debug_ms = millis_since_boot() - debug_started_ms;
     { rk.keepTime(); }
   }
 
