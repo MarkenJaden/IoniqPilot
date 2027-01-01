@@ -8,6 +8,8 @@ import importlib
 import re
 import stat
 import numpy as np
+import eigen
+import nanobind
 
 import SCons.Errors
 from SCons.Defaults import _stripixes
@@ -22,6 +24,7 @@ SetOption('num_jobs', max(1, int(os.cpu_count()/(1 if "CI" in os.environ else 2)
 
 AddOption('--ccflags', action='store', type='string', default='', help='pass arbitrary flags over the command line')
 AddOption('--verbose', action='store_true', default=False, help='show full build commands')
+AddOption('--installers', action='store_true', default=False, help='build device installers')
 release = os.path.exists(File('#git_src_commit').abspath)  # written by release packaging
 AddOption('--minimal',
           action='store_false',
@@ -249,6 +252,14 @@ else:
 np_version = SCons.Script.Value(np.__version__)
 Export('envCython', 'np_version')
 
+envNanobind = envCython.Clone()
+nanobind_dir = os.path.dirname(nanobind.__file__)
+envNanobind.Append(CPPPATH=[nanobind.include_dir(), os.path.join(nanobind_dir, "ext", "robin_map", "include"),
+                           os.path.join(eigen.INCLUDE_DIR, "eigen3")],
+                   CCFLAGS=["-fvisibility=hidden"])
+envNanobind["NANOBIND_SOURCE"] = os.path.join(nanobind_dir, "src", "nb_combined.cpp")
+Export('envNanobind')
+
 Export('env', 'arch', 'acados', 'ffmpeg_libs')
 
 # Setup cache dir
@@ -319,6 +330,7 @@ SConscript([
 if arch == "comma_arm64":
   SConscript(['openpilot/system/camerad/SConscript'])
   SConscript(['openpilot/starpilot/system/starport/SConscript'])
+  SConscript(['openpilot/starpilot/spot_monitor/SConscript'])
 
 # Build selfdrive
 SConscript([

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_TOYOTA_H
+#define SAFETY_MODES_TOYOTA_H
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/toyota_aol.h"
@@ -62,12 +63,12 @@
   {.msg = {{0x116, 0, 8, 42U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{0x101, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
-static bool toyota_secoc = false;
-static bool toyota_alt_brake = false;
-static bool toyota_stock_longitudinal = false;
-static bool toyota_lta = false;
+static bool toyota_pedal_echo = false;
+static uint32_t toyota_pedal_tx_ts = 0U;
 static bool toyota_radar_diagnostics_allowed = false;
-static int toyota_dbc_eps_torque_factor = 100;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
+static bool toyota_enhanced_bsm = false;
+static uint32_t toyota_bsm_tx_ts[2] = {0U, 0U};
+static bool toyota_bsm_session[2] = {false, false};
 
 static bool toyota_hold_main_on = false;
 static bool toyota_hold_host_seen = false;
@@ -86,7 +87,7 @@ static bool toyota_hold_gas_seen = false;
 static bool toyota_rx_ready(uint32_t now) {
   bool rx_valid = true;
   for (int i = 0; i < current_safety_config.rx_checks_len; i++) {
-    const RxStatus *status = &rx_status[i];
+    const RxStatus *status = &safety.rx_status[i];
     rx_valid &= status->msg_seen && status->valid_checksum && status->valid_quality_flag &&
                 (status->wrong_counters < MAX_WRONG_COUNTERS) && !status->lagging &&
                 (safety_get_ts_elapsed(now, status->last_timestamp) <= 1000000U);
@@ -100,9 +101,9 @@ static bool toyota_legacy_main_current(void) {
     ready = false;
     if ((current_safety_config.rx_checks_len == 6) ||
         (toyota_pedal_composite && (current_safety_config.rx_checks_len > 6))) {
-      const RxStatus *main_status = &rx_status[5];
+      const RxStatus *main_status = &safety.rx_status[5];
       ready = main_status->msg_seen && main_status->valid_checksum && main_status->valid_quality_flag &&
-        !main_status->lagging && (main_status->wrong_counters < MAX_WRONG_COUNTERS) && acc_main_on &&
+        !main_status->lagging && (main_status->wrong_counters < MAX_WRONG_COUNTERS) && safety.acc_main_on &&
         (safety_get_ts_elapsed(microsecond_timer_get(), main_status->last_timestamp) <= 303031U);
     }
   }
@@ -130,8 +131,8 @@ static bool toyota_hold_ready(int permission) {
   return toyota_rx_ready(now) && toyota_legacy_main_current() && toyota_legacy_advert_ready() &&
          (!(toyota_sdsu_status || toyota_pedal) || aol_rx_healthy()) && (!toyota_sdsu_status || toyota_sdsu_control) &&
          (!toyota_dsu_bypass || (toyota_bypass_control && !toyota_bypass_aeb)) &&
-         ((alternative_experience & hold_mask) == permission) && !toyota_stock_longitudinal && !toyota_secoc &&
-         toyota_hold_config_valid && !safety_rx_checks_invalid && !relay_malfunction && !vehicle_moving && !gas_pressed && toyota_hold_main_on &&
+         ((safety.alternative_experience & hold_mask) == permission) && !safety_setup.toyota_stock_longitudinal && !safety_setup.toyota_secoc &&
+         toyota_hold_config_valid && !safety.safety_rx_checks_invalid && !safety.relay_malfunction && !safety.vehicle_moving && !safety.gas_pressed && toyota_hold_main_on &&
          toyota_hold_main_seen && toyota_hold_speed_seen && toyota_hold_gas_seen &&
          (safety_get_ts_elapsed(now, toyota_hold_main_ts) <= 1000000U) &&
          (safety_get_ts_elapsed(now, toyota_hold_speed_ts) <= 1000000U) &&
@@ -252,7 +253,7 @@ static void toyota_optional_rx_hook(const CANPacket_t *msg) {
       toyota_camera_2aa_ambiguous = true;
     }
     const bool aol_checksum_source = (!toyota_alt_cruise && (msg->addr == 0x1D3U)) || (msg->addr == 0x262U) || (toyota_aol_secoc && (msg->addr == 0x127U));
-    const unsigned int aol_source_len = ((toyota_factory_eps5 || (toyota_dsu_bypass && toyota_bypass_eps5) || toyota_aol_rav4h_filter || toyota_alt_cruise || toyota_legacy_sdsu || toyota_legacy_advert() || (current_safety_param == 856U)) && (msg->addr == 0x262U)) ? 5U : 8U;
+    const unsigned int aol_source_len = ((toyota_factory_eps5 || (toyota_dsu_bypass && toyota_bypass_eps5) || toyota_aol_rav4h_filter || toyota_alt_cruise || toyota_legacy_sdsu || toyota_legacy_advert() || (safety.current_safety_param == 856U)) && (msg->addr == 0x262U)) ? 5U : 8U;
     if (!aol_checksum_source || ((GET_LEN(msg) == aol_source_len) && (toyota_get_checksum(msg) == toyota_compute_checksum(msg)))) {
       toyota_aol_observe(msg);
     } else if ((toyota_dsu_bypass || toyota_pedal_composite || toyota_aol_enabled || toyota_legacy_advert() || toyota_camera_2aa() || toyota_prius_filter()) && (msg->bus == 0U)) {
@@ -277,22 +278,24 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
   }
   // Required sources have already passed RX length/checksum validation here.
   // Optional ingress only runs for messages outside the required RX catalog.
-  if ((toyota_factory_stock || toyota_dsu_bypass || toyota_pedal_composite || toyota_legacy_advert() || toyota_camera_2aa() || toyota_prius_filter() || (current_safety_param == 856U)) && ((msg->addr == 0x262U) || (!toyota_alt_cruise && (msg->addr == 0x1D3U)))) {
+  if ((toyota_factory_stock || toyota_dsu_bypass || toyota_pedal_composite || toyota_legacy_advert() || toyota_camera_2aa() || toyota_prius_filter() || (safety.current_safety_param == 856U)) && ((msg->addr == 0x262U) || (!toyota_alt_cruise && (msg->addr == 0x1D3U)))) {
     toyota_aol_observe(msg);
   }
   if (toyota_alt_cruise && msg_matches(msg, 0x365U, 0U) && (GET_LEN(msg) == 7U)) {
-    acc_main_on = GET_BIT(msg, 0U);
+    safety.acc_main_on = GET_BIT(msg, 0U);
     toyota_aol_observe(msg);
   }
+  // These exact PCM gas bits also reflect our own interceptor output.
+  const bool composite_pcm_gas = toyota_pedal_composite && (safety.current_safety_param != 0xB549U) && (safety.current_safety_param != 0xBC49U);
   if (msg->bus == 0U) {
     if (toyota_pedal && (msg->addr == 0x201U) && (GET_LEN(msg) == 6U)) {
       const unsigned int gas = (((unsigned int)msg->data[0] << 8U) + msg->data[1] +
                                 ((unsigned int)msg->data[2] << 8U) + msg->data[3]) / 2U;
-      if (toyota_pedal_composite) {
+      if (composite_pcm_gas) {
         toyota_composite_pedal_gas = gas > 805U;
-        gas_pressed = toyota_composite_pcm_gas || toyota_composite_pedal_gas;
+        safety.gas_pressed = toyota_composite_pcm_gas || toyota_composite_pedal_gas;
       } else {
-        gas_pressed = gas > 805U;
+        safety.gas_pressed = gas > 805U;
       }
     }
     if (toyota_sdsu_status && (msg->addr == 0x2FFU) && (GET_LEN(msg) == 8U)) {
@@ -303,8 +306,8 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
       toyota_hold_speed_seen = true;
       toyota_hold_speed_ts = microsecond_timer_get();
     }
-    if ((((msg_matches(msg, 0x1D2U, 0U)) && !toyota_secoc) ||
-         ((msg_matches(msg, 0x116U, 0U)) && toyota_secoc)) && (GET_LEN(msg) == 8U)) {
+    if ((((msg_matches(msg, 0x1D2U, 0U)) && !safety_setup.toyota_secoc) ||
+         ((msg_matches(msg, 0x116U, 0U)) && safety_setup.toyota_secoc)) && (GET_LEN(msg) == 8U)) {
       toyota_hold_gas_seen = true;
       toyota_hold_gas_ts = microsecond_timer_get();
     }
@@ -315,19 +318,19 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
       torque_meas_new = to_signed(torque_meas_new, 16);
 
       // scale by dbc_factor
-      torque_meas_new = (torque_meas_new * toyota_dbc_eps_torque_factor) / 100;
+      torque_meas_new = (torque_meas_new * safety_setup.toyota_dbc_eps_torque_factor) / 100;
 
       // update array of sample
-      update_sample(&torque_meas, torque_meas_new);
+      update_sample(&safety.torque_meas, torque_meas_new);
 
       // increase torque_meas by 1 to be conservative on rounding
-      torque_meas.min--;
-      torque_meas.max++;
+      safety.torque_meas.min--;
+      safety.torque_meas.max++;
 
       // driver torque for angle limiting
       int torque_driver_new = (msg->data[1] << 8) | msg->data[2];
       torque_driver_new = to_signed(torque_driver_new, 16);
-      update_sample(&torque_driver, torque_driver_new);
+      update_sample(&safety.torque_driver, torque_driver_new);
 
       // LTA request angle should match current angle while inactive, clipped to max accepted angle.
       // note that angle can be relative to init angle on some TSS2 platforms, LTA has the same offset
@@ -335,39 +338,44 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
       if (!steer_angle_initializing) {
         int angle_meas_new = (msg->data[3] << 8U) | msg->data[4];
         angle_meas_new = to_signed(angle_meas_new, 16);
-        update_sample(&angle_meas, angle_meas_new);
+        update_sample(&safety.angle_meas, angle_meas_new);
       }
     }
 
     // enter controls on rising edge of ACC, exit controls on ACC off
     // exit controls on rising edge of gas press, if not alternative experience
     // exit controls on rising edge of brake press
-    if (toyota_secoc) {
+    if (safety_setup.toyota_secoc) {
       if (msg_matches(msg, 0x176U, 0U)) {
         bool cruise_engaged = GET_BIT(msg, 5U);  // PCM_CRUISE.CRUISE_ACTIVE
         pcm_cruise_check(cruise_engaged);
       }
       if (msg_matches(msg, 0x116U, 0U)) {
-        gas_pressed = msg->data[1] != 0U;  // GAS_PEDAL.GAS_PEDAL_USER
+        safety.gas_pressed = msg->data[1] != 0U;  // GAS_PEDAL.GAS_PEDAL_USER
       }
       if (msg_matches(msg, 0x101U, 0U)) {
-        brake_pressed = GET_BIT(msg, 3U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_rav4_prime_generated.dbc)
+        safety.brake_pressed = GET_BIT(msg, 3U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_rav4_prime_generated.dbc)
       }
     } else {
       if (msg_matches(msg, 0x1D2U, 0U)) {
         bool cruise_engaged = GET_BIT(msg, 5U);  // PCM_CRUISE.CRUISE_ACTIVE
         pcm_cruise_check(cruise_engaged);
-        if (toyota_pedal_composite) {
-          toyota_composite_pcm_gas = !GET_BIT(msg, 4U);
-          gas_pressed = toyota_composite_pcm_gas || toyota_composite_pedal_gas;
-        } else if (!toyota_pedal) { gas_pressed = !GET_BIT(msg, 4U); }  // PCM_CRUISE.GAS_RELEASED
+        if (composite_pcm_gas) {
+          // The Corolla PCM also reports light driver inputs below the pedal threshold.
+          // Ignore only feedback within 100 ms of a permitted interceptor command.
+          if (toyota_pedal_echo && (safety_get_ts_elapsed(microsecond_timer_get(), toyota_pedal_tx_ts) > 100000U)) {
+            toyota_pedal_echo = false;
+          }
+          toyota_composite_pcm_gas = !GET_BIT(msg, 4U) && !toyota_pedal_echo;
+          safety.gas_pressed = toyota_composite_pcm_gas || toyota_composite_pedal_gas;
+        } else if (!toyota_pedal) { safety.gas_pressed = !GET_BIT(msg, 4U); }  // PCM_CRUISE.GAS_RELEASED
         else { /* Standalone pedal retains its independently observed gas state. */ }
       }
-      if (!toyota_alt_brake && (msg_matches(msg, 0x226U, 0U))) {
-        brake_pressed = GET_BIT(msg, 37U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_nodsu_pt_generated.dbc)
+      if (!safety_setup.toyota_alt_brake && (msg_matches(msg, 0x226U, 0U))) {
+        safety.brake_pressed = GET_BIT(msg, 37U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_nodsu_pt_generated.dbc)
       }
-      if (toyota_alt_brake && (msg_matches(msg, 0x224U, 0U))) {
-        brake_pressed = GET_BIT(msg, 5U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_new_mc_pt_generated.dbc)
+      if (safety_setup.toyota_alt_brake && (msg_matches(msg, 0x224U, 0U))) {
+        safety.brake_pressed = GET_BIT(msg, 5U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_new_mc_pt_generated.dbc)
       }
     }
 
@@ -380,7 +388,7 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
         speed += wheel_speed - 6767;
       }
       // check that all wheel speeds are at zero value
-      vehicle_moving = speed != 0;
+      safety.vehicle_moving = speed != 0;
 
       UPDATE_VEHICLE_SPEED(speed / 4.0 * 0.01 * KPH_TO_MS);
     }
@@ -441,12 +449,11 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
     const unsigned int gas2 = ((unsigned int)msg->data[2] << 8U) | msg->data[3];
     tx = (GET_LEN(msg) == 6U) && (msg->data[5] == toyota_pedal_checksum(msg)) &&
          ((msg->data[4] & 0x70U) == 0U) && (neutral ||
-          (!toyota_stock_longitudinal && aol_rx_healthy() && longitudinal_controls_allowed() &&
+          (!safety_setup.toyota_stock_longitudinal && aol_rx_healthy() && longitudinal_controls_allowed() &&
            (!toyota_pedal_composite || filter_long_ready) &&
-           !gas_pressed && !brake_pressed && GET_BIT(msg, 39U) && (gas1 >= 475U) && (gas1 <= 1275U) && (gas2 >= 949U) && (gas2 <= 1749U) &&
+           !safety.gas_pressed && !safety.brake_pressed && GET_BIT(msg, 39U) && (gas1 >= 475U) && (gas1 <= 1275U) && (gas2 >= 949U) && (gas2 <= 1749U) &&
            (gas2 >= (gas1 + 473U)) && (gas2 <= (gas1 + 475U))));
   }
-
 
   // Check if msg is sent on BUS 0
   if (msg->bus == 0U) {
@@ -456,7 +463,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
       desired_accel = to_signed(desired_accel, 16);
 
       bool violation = !filter_long_ready && ((desired_accel != 0) || (!GET_BIT(msg, 24U) && GET_BIT(msg, 31U)));
-      if (toyota_secoc) {
+      if (safety_setup.toyota_secoc) {
         // SecOC cars move accel to 0x183. Only allow inactive accel on 0x343 to match stock behavior
         violation = desired_accel != TOYOTA_LONG_LIMITS.inactive_accel;
       }
@@ -465,7 +472,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
       violation |= !auto_hold && longitudinal_accel_checks(desired_accel, TOYOTA_LONG_LIMITS);
 
       // only ACC messages that cancel are allowed when openpilot is not controlling longitudinal
-      if (toyota_stock_longitudinal) {
+      if (safety_setup.toyota_stock_longitudinal) {
         bool cancel_req = GET_BIT(msg, 24U);
         if (!cancel_req) {
           violation = true;
@@ -506,7 +513,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
       lta_angle = to_signed(lta_angle, 16);
 
       bool steer_control_enabled = lta_request || lta_request2;
-      if (!toyota_lta) {
+      if (!safety_setup.toyota_lta) {
         // using torque (LKA), block LTA msgs with actuation requests
         if (steer_control_enabled || (lta_angle != 0) || (torque_wind_down != 0)) {
           tx = false;
@@ -532,12 +539,12 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
         }
 
         // check if we should wind down torque
-        int driver_torque = SAFETY_MIN(SAFETY_ABS(torque_driver.min), SAFETY_ABS(torque_driver.max));
+        int driver_torque = SAFETY_MIN(SAFETY_ABS(safety.torque_driver.min), SAFETY_ABS(safety.torque_driver.max));
         if ((driver_torque > TOYOTA_LTA_MAX_DRIVER_TORQUE) && (torque_wind_down != 0)) {
           tx = false;
         }
 
-        int eps_torque = SAFETY_MIN(SAFETY_ABS(torque_meas.min), SAFETY_ABS(torque_meas.max));
+        int eps_torque = SAFETY_MIN(SAFETY_ABS(safety.torque_meas.min), SAFETY_ABS(safety.torque_meas.max));
         if ((eps_torque > TOYOTA_LTA_MAX_MEAS_TORQUE) && (torque_wind_down != 0)) {
           tx = false;
         }
@@ -545,7 +552,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
     }
 
     // STEERING_LTA_2 angle steering check (SecOC)
-    if (toyota_secoc && (msg_matches(msg, 0x131U, 0U))) {
+    if (safety_setup.toyota_secoc && (msg_matches(msg, 0x131U, 0U))) {
       // SecOC cars block any form of LTA actuation for now
       bool lta_request = GET_BIT(msg, 3U);  // STEERING_LTA_2.STEER_REQUEST
       bool lta_request2 = GET_BIT(msg, 0U);  // STEERING_LTA_2.STEER_REQUEST_2
@@ -567,7 +574,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
         tx = false;
       }
       // When using LTA (angle control), assert no actuation on LKA message
-      if (!toyota_lta) {
+      if (!safety_setup.toyota_lta) {
         if (steer_torque_cmd_checks(desired_torque, steer_req, TOYOTA_TORQUE_STEERING_LIMITS)) {
           tx = false;
         }
@@ -577,7 +584,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
         }
       }
     }
-    if ((msg_matches(msg, 0x344U, 0U)) && ((alternative_experience & ALT_EXP_TOYOTA_AEB_HOLD) != 0)) {
+    if ((msg_matches(msg, 0x344U, 0U)) && ((safety.alternative_experience & ALT_EXP_TOYOTA_AEB_HOLD) != 0)) {
       const bool exact_hold = (msg->data[0] == 0xFDU) && (msg->data[1] == 0x80U) &&
                               (msg->data[2] == 0U) && (msg->data[3] == 0U) && (msg->data[4] <= 1U) &&
                               (msg->data[5] == 0U) && (msg->data[6] == 0U);
@@ -602,9 +609,28 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
       // Never admit arbitrary UDS, an unobserved/stale stop, or a moving car.
       const uint32_t now = microsecond_timer_get();
       tx &= toyota_rx_ready(now) && toyota_hold_speed_seen && toyota_hold_gas_seen &&
-            !vehicle_moving && !gas_pressed && !safety_rx_checks_invalid && !relay_malfunction &&
+            !safety.vehicle_moving && !safety.gas_pressed && !safety.safety_rx_checks_invalid && !safety.relay_malfunction &&
             (safety_get_ts_elapsed(now, toyota_hold_speed_ts) <= 100000U) &&
             (safety_get_ts_elapsed(now, toyota_hold_gas_ts) <= 100000U);
+    } else if (toyota_enhanced_bsm && ((msg->data[0] == 0x41U) || (msg->data[0] == 0x42U))) {
+      const unsigned int side = msg->data[0] - 0x41U;
+      const uint64_t request = payload & ~0xFFULL;
+      const bool stop_polling = request == 0x0000000001100200ULL;
+      const bool start = request == 0x0000000060100200ULL;
+      const bool poll = request == 0x0000000069210200ULL;
+      const uint32_t now = microsecond_timer_get();
+      const bool wheel_speed_current = toyota_hold_speed_seen &&
+                                      (safety_get_ts_elapsed(now, toyota_hold_speed_ts) <= 100000U);
+      const bool ready = toyota_rx_ready(now) && wheel_speed_current && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+      const bool session = toyota_bsm_session[side];
+      const bool paced = safety_get_ts_elapsed(now, toyota_bsm_tx_ts[side]) >= 40000U;
+      const bool enable = start && !session && (vehicle_speed.values[0] > (7 * VEHICLE_SPEED_FACTOR));
+      const bool poll_allowed = poll && session && paced && (vehicle_speed.values[0] > (6 * VEHICLE_SPEED_FACTOR));
+      tx &= (stop_polling && session) || (ready && (enable || poll_allowed));
+      if (tx) {
+        toyota_bsm_session[side] = !stop_polling;
+        toyota_bsm_tx_ts[side] = now;
+      }
     } else {
       // Preserve the original radar-only tester-present allowance and configuration scope.
       tx &= toyota_radar_diagnostics_allowed && (payload == 0x00000000003E020FULL);
@@ -615,10 +641,19 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
   if ((toyota_dsu_bypass || toyota_legacy_sdsu || toyota_legacy_advert()) && toyota_alt_cruise && msg_matches(msg, 0x365U, 0U)) {
     tx = false;
   }
+  if (tx && !safety.relay_malfunction && (safety.current_safety_param == 0xB558U) && msg_matches(msg, 0x200U, 0U) && GET_BIT(msg, 39U)) {
+    toyota_pedal_echo = true;
+    toyota_pedal_tx_ts = microsecond_timer_get();
+  }
   return tx;
 }
 
 static safety_config toyota_init(uint16_t param) {
+  toyota_enhanced_bsm = (param == 73U) && ((safety.alternative_experience & ALT_EXP_TOYOTA_ENHANCED_BSM) != 0);
+  for (unsigned int i = 0U; i < 2U; i++) {
+    toyota_bsm_tx_ts[i] = 0U;
+    toyota_bsm_session[i] = false;
+  }
   const uint16_t parent_param = toyota_pedal_parent_param(param);
   toyota_factory_stock = toyota_factory_stock_param(parent_param);
   toyota_factory_eps5 = toyota_factory_stock && (parent_param != 0x6242U) && (parent_param != 0x6249U);
@@ -631,6 +666,8 @@ static safety_config toyota_init(uint16_t param) {
   toyota_bypass_control = false;
   toyota_bypass_aeb = false;
   toyota_pedal_composite = toyota_pedal_composite_param(param);
+  toyota_pedal_echo = false;
+  toyota_pedal_tx_ts = 0U;
   toyota_composite_pcm_gas = false;
   toyota_composite_pedal_gas = false;
   toyota_aol_configure(base_param);
@@ -692,32 +729,32 @@ static safety_config toyota_init(uint16_t param) {
 
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
 #ifdef ALLOW_DEBUG
-  toyota_secoc = GET_FLAG(base_param, TOYOTA_PARAM_SECOC);
+  safety_setup.toyota_secoc = GET_FLAG(base_param, TOYOTA_PARAM_SECOC);
 #endif
 
-  toyota_alt_brake = GET_FLAG(base_param, TOYOTA_PARAM_ALT_BRAKE);
-  toyota_stock_longitudinal = GET_FLAG(base_param, TOYOTA_PARAM_STOCK_LONGITUDINAL);
-  toyota_radar_diagnostics_allowed = !toyota_dsu_bypass && !toyota_stock_longitudinal && (!GET_FLAG(base_param, TOYOTA_PARAM_SECOC) || (toyota_secoc && (base_param == 6217U))) && (base_param != 0x1049U) && (base_param != 0x1449U) && !toyota_eps8_sdsu && !toyota_legacy_sdsu && !toyota_legacy_advert_param(base_param) && !toyota_camera_2aa_param(base_param) && !toyota_prius_filter_param(base_param);
-  toyota_lta = !toyota_legacy_advert_param(base_param) && GET_FLAG(base_param, TOYOTA_PARAM_LTA);
-  toyota_dbc_eps_torque_factor = base_param & TOYOTA_EPS_FACTOR;
+  safety_setup.toyota_alt_brake = GET_FLAG(base_param, TOYOTA_PARAM_ALT_BRAKE);
+  safety_setup.toyota_stock_longitudinal = GET_FLAG(base_param, TOYOTA_PARAM_STOCK_LONGITUDINAL);
+  toyota_radar_diagnostics_allowed = !toyota_dsu_bypass && !safety_setup.toyota_stock_longitudinal && (!GET_FLAG(base_param, TOYOTA_PARAM_SECOC) || (safety_setup.toyota_secoc && (base_param == 6217U))) && (base_param != 0x1049U) && (base_param != 0x1449U) && !toyota_eps8_sdsu && !toyota_legacy_sdsu && !toyota_legacy_advert_param(base_param) && !toyota_camera_2aa_param(base_param) && !toyota_prius_filter_param(base_param);
+  safety_setup.toyota_lta = !toyota_legacy_advert_param(base_param) && GET_FLAG(base_param, TOYOTA_PARAM_LTA);
+  safety_setup.toyota_dbc_eps_torque_factor = base_param & TOYOTA_EPS_FACTOR;
 
   safety_config ret;
   if (toyota_pedal) {
-    if (toyota_stock_longitudinal) {
+    if (safety_setup.toyota_stock_longitudinal) {
       SET_TX_MSGS(TOYOTA_PEDAL_STOCK_TX_MSGS, ret);
     } else if (toyota_pedal_composite) {
       SET_TX_MSGS(TOYOTA_COMPOSITE_LONG_TX_MSGS, ret);
     } else {
       SET_TX_MSGS(TOYOTA_PEDAL_LONG_TX_MSGS, ret);
     }
-  } else if (toyota_secoc) {
-    if (toyota_stock_longitudinal) {
+  } else if (safety_setup.toyota_secoc) {
+    if (safety_setup.toyota_stock_longitudinal) {
       SET_TX_MSGS(TOYOTA_SECOC_TX_MSGS, ret);
     } else {
       SET_TX_MSGS(TOYOTA_SECOC_LONG_TX_MSGS, ret);
     }
   } else {
-    if (toyota_stock_longitudinal) {
+    if (safety_setup.toyota_stock_longitudinal) {
       SET_TX_MSGS(TOYOTA_TX_MSGS, ret);
     } else {
       if ((base_param == 0x1049U) || (base_param == 0x9049U) || (base_param == 0x1449U) || toyota_eps8_sdsu || toyota_legacy_sdsu || toyota_legacy_advert_param(base_param) || toyota_camera_2aa_param(base_param) || toyota_prius_filter_param(base_param)) {
@@ -728,7 +765,7 @@ static safety_config toyota_init(uint16_t param) {
     }
   }
 
-  if (toyota_secoc) {
+  if (safety_setup.toyota_secoc) {
     static const RxCheck toyota_secoc_rx_checks[] = {
       TOYOTA_SECOC_RX_CHECKS
     };
@@ -746,8 +783,8 @@ static safety_config toyota_init(uint16_t param) {
     };
     // LTA alone validates initialized measured angle. Preserve the existing
     // alternate-brake selection only on non-LTA profiles.
-    toyota_rx_checks[1].msg[0].ignore_quality_flag = !toyota_lta;
-    toyota_rx_checks[3].msg[0].addr = (!toyota_lta && toyota_alt_brake) ? 0x224U : 0x226U;
+    toyota_rx_checks[1].msg[0].ignore_quality_flag = !safety_setup.toyota_lta;
+    toyota_rx_checks[3].msg[0].addr = (!safety_setup.toyota_lta && safety_setup.toyota_alt_brake) ? 0x224U : 0x226U;
     const bool standalone_pedal = toyota_pedal && !toyota_pedal_composite;
     toyota_rx_checks[4].msg[0] = (CanMsgCheck){.addr = toyota_alt_cruise ? 0x365 : (standalone_pedal ? 0x201 : 0x2FF),
       .bus = 0U, .len = toyota_alt_cruise ? 7 : (standalone_pedal ? 6 : 8), .frequency = toyota_alt_cruise ? 10U : 50U,
@@ -853,7 +890,7 @@ static safety_config toyota_init(uint16_t param) {
 }
 
 static bool toyota_fwd_hook(int bus_num, int addr) {
-  return (toyota_dsu_bypass && !toyota_stock_longitudinal && (bus_num == 2) && (addr == 0x343)) ||
+  return (toyota_dsu_bypass && !safety_setup.toyota_stock_longitudinal && (bus_num == 2) && (addr == 0x343)) ||
          ((bus_num == 2) && (addr == 0x344) && toyota_hold_ready(ALT_EXP_TOYOTA_AEB_HOLD) &&
          toyota_hold_host_seen && (safety_get_ts_elapsed(microsecond_timer_get(), toyota_hold_host_ts) <= 100000U));
 }
@@ -869,3 +906,5 @@ const safety_hooks toyota_hooks = {
   .compute_checksum = toyota_compute_checksum,
   .get_quality_flag_valid = toyota_get_quality_flag_valid,
 };
+
+#endif  // SAFETY_MODES_TOYOTA_H

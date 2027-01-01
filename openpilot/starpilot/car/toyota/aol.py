@@ -2,26 +2,26 @@ from dataclasses import replace
 
 from opendbc.car import structs
 from opendbc.car.toyota.config_cache import cached_config
-from opendbc.car.toyota.values import CAR, ToyotaFlags, ToyotaSafetyFlags, EPS_SCALE, uses_toyota_auto_hold_aeb
+from opendbc.car.toyota.values import ARS510_RADAR_CAR, CAR, ToyotaFlags, ToyotaSafetyFlags, EPS_SCALE, uses_toyota_auto_hold_aeb
 from openpilot.starpilot.aol.policy import AolVehiclePolicy
 from openpilot.starpilot.aol.intent import AolCardIntent, AOL_TOGGLE
 
 AOL_WORDS = frozenset((
-  0xE449, 0xE649, 0x3049, 0x3249, 0x3449, 0x3649, 0xA042, 0xA049, 0xA242, 0xA249, 0xA449, 0xA649,
+  0xE449, 0xE649, 0x3049, 0x3249, 0x3449, 0x3649, 0xA036, 0xA042, 0xA049, 0xA236, 0xA242, 0xA249, 0xA449, 0xA649,
   0xA849, 0xA949, 0xA958, 0xA964, 0xAA49, 0xAB49, 0xAB58, 0xAB64, 0xB149, 0xB158,
   0xB164, 0xB349, 0xB358, 0xB364, 0xB449, 0xB549, 0xB558, 0xB564, 0xB649, 0xB749,
-  0xB758, 0xB764, 0xB842, 0xB849, 0xBA42, 0xBA49, 0xE042, 0xE049, 0xE242, 0xE249,
-  0xE84D, 0xE949, 0xEA4D, 0xEB49, 0xF049, 0xF04D, 0xF149, 0xF249, 0xF24D, 0xF349,
+  0xB758, 0xB764, 0xB842, 0xB849, 0xBA42, 0xBA49, 0xBC49, 0xE042, 0xE049, 0xE242, 0xE249,
+  0xE84D, 0xE949, 0xEA4D, 0xEB49, 0xF036, 0xF04D, 0xF149, 0xF236, 0xF24D, 0xF349,
   0xF44D, 0xF549, 0xF64D, 0xF749,
   0x8949, 0x8B49,
   0x8849, 0x8A49, 0x9849, 0x9A49, 0x9842, 0x9A42, 0x8958, 0x8B58, 0x8964, 0x8B64, 0xC84D, 0xCA4D, 0xC949, 0xCB49,
-  0x8042, 0x8242, 0xC042, 0xC242, 0xD049, 0xD249,
+  0x8042, 0x8242, 0xC042, 0xC242, 0xD036, 0xD236,
   0xC049, 0xC249,
   0x9449, 0x9549, 0x9558, 0x9564, 0x9649, 0x9749, 0x9758, 0x9764, 0xD44D, 0xD549, 0xD64D, 0xD749,
   0x5249, 0x5349, 0x5358, 0x5364, 0x564D, 0x5749, 0x6242, 0x6249,
-  73, 585, 856, 4169, 4681, 2121, 2633, 6217, 0x9049, 0x9249,
+  73, 566, 585, 856, 4169, 4681, 2121, 2633, 6217, 0x9049, 0x9249,
   0xB049, 0xB249, 0x2449, 0x2649, 0x2049, 0x2249, 0x424D, 0x449, 0x649, 0x1449, 0x1649,
-  0x8049, 0x8249, 0x8449, 0x8649, 0x9158, 0x9358, 0x9149,
+  0x8036, 0x8236, 0x8049, 0x8249, 0x8449, 0x8649, 0x9158, 0x9358, 0x9149,
   0x9349, 0x9164, 0x9364, 0xd149, 0xd349, 0xd04d, 0xd24d,
 ))
 
@@ -38,6 +38,9 @@ def secoc_qualified(cp, *, marked_only=False):
     if cp.openpilotLongitudinalControl:
       required |= ToyotaFlags.DISABLE_RADAR
   allowed = required | ToyotaFlags.HYBRID | ToyotaFlags.HAS_BSM
+  if radar:
+    # the ACC target receiver also runs under alpha long's radar disable (DISABLE_RADAR)
+    allowed |= ToyotaFlags.ARS510_RADAR
   if (cp is None or cp.brand != 'toyota' or cp.carFingerprint not in SECOC_TORQUE_CARS or
       cp.notCar or cp.passive or cp.dashcamOnly or not cp.pcmCruise or (not cp.openpilotLongitudinalControl and not radar) or
       not cp.secOcRequired or not cp.secOcKeyAvailable or
@@ -74,10 +77,9 @@ def radar_filter_qualified(cp, *, marked_only=False):
   if cp.carFingerprint in (CAR.TOYOTA_RAV4_TSS2_2022, CAR.TOYOTA_CHR_TSS2):
     required |= ToyotaFlags.TSS2 | ToyotaFlags.RADAR_ACC | ToyotaFlags.RAISED_ACCEL_LIMIT
   allowed = required | ToyotaFlags.HYBRID | ToyotaFlags.HAS_BSM | ToyotaFlags.FILTER_BUTTONS
-  if cp.carFingerprint == CAR.TOYOTA_RAV4_TSS2_2022:
-    allowed |= ToyotaFlags.ARS510_RADAR | ToyotaFlags.ARS510_FUSED
-  return bool(cp.flags & required == required and not int(cp.flags) & ~int(allowed) and
-              (not cp.flags & ToyotaFlags.ARS510_FUSED or cp.flags & ToyotaFlags.ARS510_RADAR))
+  if cp.carFingerprint in ARS510_RADAR_CAR:
+    allowed |= ToyotaFlags.ARS510_RADAR
+  return bool(cp.flags & required == required and not int(cp.flags) & ~int(allowed))
 
 
 def angle_qualified(cp, *, marked_only=False):
@@ -104,7 +106,7 @@ def stock_prius_retrofit_qualified(cp, *, marked_only=False):
       cp.alternativeExperience not in ((32,) if marked_only else (0, 32))):
     return False
   config = cp.safetyConfigs[0]
-  return config.safetyModel == structs.CarParams.SafetyModel.toyota and config.safetyParam == 585
+  return config.safetyModel == structs.CarParams.SafetyModel.toyota and config.safetyParam == 566
 
 
 @cached_config
@@ -165,7 +167,12 @@ def qualified(cp, *, marked_only=False):
   allowed_experience = (32 | hold_permission,) if hold else (32,)
   if not marked_only:
     allowed_experience += (0, hold_permission) if hold else (0,)
-  if (cp.alternativeExperience not in allowed_experience or
+  from opendbc.car.toyota import enhanced_bsm
+  from opendbc.safety import ALTERNATIVE_EXPERIENCE
+  experience = cp.alternativeExperience
+  if enhanced_bsm.configured(cp):
+    experience &= ~ALTERNATIVE_EXPERIENCE.TOYOTA_ENHANCED_BSM
+  if (experience not in allowed_experience or
       hold and not toyota_auto_hold_supported(cp)):
     return False
   required_flags = ToyotaFlags.TSS2 | ToyotaFlags.NO_DSU | ToyotaFlags.RAISED_ACCEL_LIMIT
@@ -177,7 +184,8 @@ def qualified(cp, *, marked_only=False):
     if hold:
       return False
   allowed_flags = required_flags | ToyotaFlags.HYBRID | ToyotaFlags.HAS_BSM
-  if cp.carFingerprint == CAR.TOYOTA_RAV4_TSS2_2022 and not cp.openpilotLongitudinalControl:
+  if cp.carFingerprint in ARS510_RADAR_CAR:
+    # the ACC target receiver also runs under alpha long's radar disable (DISABLE_RADAR)
     allowed_flags |= ToyotaFlags.ARS510_RADAR
   if cp.flags & required_flags != required_flags or int(cp.flags) & ~int(allowed_flags | ToyotaFlags.AUTO_BRAKE_HOLD):
     return False

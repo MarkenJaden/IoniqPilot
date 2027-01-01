@@ -49,12 +49,24 @@ class ET:
 EVENT_NAME = {v: k for k, v in EventName.schema.enumerants.items()}
 
 
+def parked_cruise_shutdown(CS, sm, now: float, *, enabled: bool, active: bool) -> bool:
+  if enabled or active or CS.gearShifter != 'park' or not CS.standstill or CS.cruiseState.enabled:
+    return False
+  if not all(sm.seen[s] and sm.valid[s] and sm.alive[s] and 0 <= now - sm.recv_time[s] <= .25
+             for s in ('deviceState', 'pandaStates')):
+    return False
+  pandas = sm['pandaStates']
+  return (not sm['deviceState'].started and len(pandas) > 0 and
+          all(not p.ignitionLine and not p.ignitionCan and not p.controlsAllowed and not len(p.faults) for p in pandas))
+
+
 class Events:
   def __init__(self, event_rules: dict | None = None):
     self.event_rules = EVENTS | event_rules if event_rules else EVENTS
     self.events: list[int] = []
     self.static_events: list[int] = []
-    self.event_counters = dict.fromkeys(self.event_rules.keys(), 0)
+    self.event_counters = dict.fromkeys(self.event_rules, 0)
+    self._counted_events: set[int] = set()
 
   @property
   def names(self) -> list[int]:
@@ -69,11 +81,19 @@ class Events:
     bisect.insort(self.events, event_name)
 
   def clear(self) -> None:
-    self.event_counters = {k: (v + 1 if k in self.events else 0) for k, v in self.event_counters.items()}
+    current = {name for name in self.events if name in self.event_counters}
+    for name in self._counted_events - current:
+      self.event_counters[name] = 0
+    for name in current:
+      self.event_counters[name] += 1
+    self._counted_events = current
     self.events = self.static_events.copy()
 
   def contains(self, event_type: str) -> bool:
-    return any(event_type in self.event_rules.get(e, {}) for e in self.events)
+    for name in self.events:
+      if event_type in self.event_rules.get(name, ()):
+        return True
+    return False
 
   def create_alerts(self, event_types: list[str], callback_args=None):
     if callback_args is None:
@@ -236,6 +256,28 @@ def user_soft_disable_alert(alert_text_2: str) -> AlertCallbackType:
     return UserSoftDisableAlert(alert_text_2)
   return func
 
+def reverse_gear_alert(alert_text_2: str) -> AlertCallbackType:
+  def func(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+    return EngagementAlert(AudibleAlert.disengage) if CS.standstill else ImmediateDisableAlert(alert_text_2)
+  return func
+
+def wrong_gear_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if CS.standstill and CS.gearShifter == car.CarState.GearShifter.park:
+    return EngagementAlert(AudibleAlert.none)
+  alert = user_soft_disable_alert("Gear not D")(CP, CS, sm, metric, soft_disable_time, personality)
+  if CS.standstill:
+    alert.creation_delay = .5
+  return alert
+
+def temporary_steering_advisory(CP, CS, sm, metric, soft_disable_time, personality) -> Alert:
+  from opendbc.car.mazda.stock_aol import qualified as mazda_aol_qualified
+
+  mazda_aol = mazda_aol_qualified(CP, marked_only=True)
+  return Alert("Steering Assist Temporarily Unavailable", "", AlertStatus.userPrompt, AlertSize.small,
+               Priority.LOW, VisualAlert.none if mazda_aol else VisualAlert.steerRequired,
+               AudibleAlert.none if mazda_aol else AudibleAlert.prompt, 1.8)
+
+
 def startup_master_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   branch = get_short_branch()  # Ensure get_short_branch is cached to avoid lags on startup
   if "REPLAY" in os.environ:
@@ -266,6 +308,8 @@ def calibration_incomplete_alert(CP: car.CarParams, CS: car.CarState, sm: messag
 
 def too_distracted_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   if sm['driverMonitoringState'].lockout:
+    if sm['driverMonitoringState'].lockoutUntilRestart:
+      return NoEntryAlert("Too Distracted", "Unavailable Until Restart", priority=Priority.HIGH)
     mins_left = sm['driverMonitoringState'].lockoutMinutesRemaining
     return NoEntryAlert("Too Distracted", f"{mins_left} minute{'s' if mins_left != 1 else ''} Left", priority=Priority.HIGH)
   return NoEntryAlert("Pay Attention to Engage", priority=Priority.HIGH)
@@ -370,6 +414,9 @@ def longitudinal_maneuver_alert(CP: car.CarParams, CS: car.CarState, sm: messagi
 
 def personality_changed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   personality = str(personality).title()
+  if CP.brand == 'toyota' and 'starpilotCarState' in sm.services and sm.valid['starpilotCarState'] and sm['starpilotCarState'].toyotaDashGap:
+    return Alert(f"Driving Personality: {personality}", "", AlertStatus.normal, AlertSize.small,
+                 Priority.LOWER, VisualAlert.none, AudibleAlert.prompt, 1.5)
   return NormalPermanentAlert(f"Driving Personality: {personality}", duration=1.5)
 
 
@@ -500,6 +547,14 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.warningSoft, 2.),
   },
 
+  EventName.sleepWarning: {
+    ET.PERMANENT: Alert(
+      "PAY ATTENTION",
+      "Sleep Detected",
+      AlertStatus.userPrompt, AlertSize.full,
+      Priority.HIGH, VisualAlert.steerRequired, AudibleAlert.prompt, 3.),
+  },
+
   EventName.ldw: {
     ET.PERMANENT: Alert(
       "Lane Departure Detected",
@@ -511,11 +566,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # ********** events only containing alerts that display while engaged **********
 
   EventName.steerTempUnavailableSilent: {
-    ET.WARNING: Alert(
-      "Steering Assist Temporarily Unavailable",
-      "",
-      AlertStatus.userPrompt, AlertSize.small,
-      Priority.LOW, VisualAlert.steerRequired, AudibleAlert.prompt, 1.8),
+    ET.WARNING: temporary_steering_advisory,
   },
 
   EventName.driverDistracted1: {
@@ -690,6 +741,14 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
     ET.USER_DISABLE: EngagementAlert(AudibleAlert.disengage),
   },
 
+  EventName.startupCruiseCanceled: {
+    ET.PERMANENT: Alert(
+      "Cruise Canceled",
+      "Cruise was on at startup",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.disengage, 3.),
+  },
+
   EventName.buttonCancel: {
     ET.USER_DISABLE: EngagementAlert(AudibleAlert.disengage),
     ET.NO_ENTRY: NoEntryAlert("Cancel Pressed"),
@@ -806,7 +865,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.wrongGear: {
-    ET.SOFT_DISABLE: user_soft_disable_alert("Gear not D"),
+    ET.SOFT_DISABLE: wrong_gear_alert,
     ET.NO_ENTRY: NoEntryAlert("Gear not D"),
   },
 
@@ -959,7 +1018,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.full,
       Priority.LOWEST, VisualAlert.none, AudibleAlert.none, .2, creation_delay=0.5),
-    ET.USER_DISABLE: ImmediateDisableAlert("Reverse Gear"),
+    ET.USER_DISABLE: reverse_gear_alert("Reverse Gear"),
     ET.NO_ENTRY: NoEntryAlert("Reverse Gear"),
   },
 
@@ -1079,7 +1138,7 @@ if HARDWARE.get_device_type() == 'mici':
         "",
         AlertStatus.normal, AlertSize.full,
         Priority.LOWEST, VisualAlert.none, AudibleAlert.none, .2, creation_delay=0.5),
-      ET.USER_DISABLE: ImmediateDisableAlert("Reverse"),
+      ET.USER_DISABLE: reverse_gear_alert("Reverse"),
       ET.NO_ENTRY: NoEntryAlert("Reverse"),
     },
   })

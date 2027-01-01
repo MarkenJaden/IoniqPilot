@@ -27,6 +27,7 @@ from opendbc.bluepilot_lateral.core.values_ext import (
   BP_ANGLE_LIMITS, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
 )
 from opendbc.bluepilot_lateral.params.manifest import default
+from openpilot.starpilot.car.ford.steering_limits import SPEED_KPH, steering_limits
 
 # The host negates path angle before packing the DBC range [-0.5, 0.5235] rad.
 # Keep saturation and clamping in the internal convention to prevent unsigned wrap.
@@ -60,6 +61,12 @@ _STALL_MAX_BLIPS = 3         # give up on a stuck episode; devLim telemetry keep
 _STALL_PROGRESS_EPS = 0.00002  # one native CAN curvature unit
 # The pulse releases steering for 300 ms; never fire it in a curve.
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
+
+# High-curvature path-angle gain below 13.5 m/s as (speeds, gains). The Lightning PSCM reached only
+# 78-94% of the requested curvature at 1.30 (hands-off steady curves, routes 0000013b/00000140); these
+# match 1 / (K2(d) * v) from BluePilot's RL38-14D003-AA preview table (bluepilot-lateral 209d098 core/module_tables.py).
+DEFAULT_LOW_SPEED_GAIN = ((13.5,), (1.30,))
+LIGHTNING_LOW_SPEED_GAIN = ((3., 5., 7.5, 10.5, 13.5), (1.65, 1.64, 1.54, 1.38, 1.30))
 
 
 # the settings angle mode reads (params/manifest.py): (attribute, key)
@@ -103,6 +110,7 @@ class CurvatureConditioner:
 class StarPilotFordController:
   def __init__(self, CP, inputs, shared):
     self.CP = CP
+    self.module_limits = steering_limits(CP)
     self.conditioner = CurvatureConditioner()
     self.native_curvature_bounds: tuple[float, float] | None = None
     # StarPilot uses the platform defaults, not hidden BluePilot user adjustment knobs.
@@ -116,6 +124,7 @@ class StarPilotFordController:
     # High-speed gain factors: set per-platform via carFingerprint in update_angle_params.
     self.path_angle_gain_lowC_highV = 1.0   # dampening at high speed, low curvature
     self.path_angle_gain_highC_highV = 1.0  # gain at high speed, high curvature
+    self.low_speed_gain = DEFAULT_LOW_SPEED_GAIN
     self.bp_path_angle_gain_lowC_highV = 1.0
     self.bp_path_angle_gain_highC_highV = 1.0
     # Telemetry copies of the user "feel" multipliers (ANGLE_SETTINGS)
@@ -153,6 +162,7 @@ class StarPilotFordController:
       low, high = ANGLE_GAIN_CAN
     self.path_angle_gain_lowC_highV = low
     self.path_angle_gain_highC_highV = high
+    self.low_speed_gain = LIGHTNING_LOW_SPEED_GAIN if fp == "FORD_F_150_LIGHTNING_MK1" else DEFAULT_LOW_SPEED_GAIN
     for attr, key in ANGLE_SETTINGS:
       setattr(self, attr, default(key))
     self.enable_lane_positioning_ang = False
@@ -344,6 +354,9 @@ class StarPilotFordController:
     # here; this brings angle mode's actual steering intent in line with that proven behavior rather
     # than only clipping the value reported to panda (which would make the check a no-op).
     current_curvature = self.inputs.get_current_curvature(CS)
+    if self.module_limits is not None:
+      limit = float(interp(v_ego * 3.6, SPEED_KPH, self.module_limits)) / max(1., v_ego ** 2)
+      kappa_cmd = min(limit, max(-limit, kappa_cmd))
     self.shared.bp_curvature_deviation_limited = False
     if v_ego > 9:
       _kappa_cmd_pre_error_clip = kappa_cmd
@@ -370,7 +383,9 @@ class StarPilotFordController:
     self.low_gain_calc = interp(
       v_ego, [13.5, 26.82], [1.0, (self.path_angle_gain_lowC_highV * self.user_dampening_factor)]
     )
-    self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
+    low_speeds, low_gains = self.low_speed_gain
+    self.high_gain_calc = interp(v_ego, [*low_speeds, 26.82], [*(gain * self.low_speed_curv_factor for gain in low_gains),
+                                                              self.path_angle_gain_highC_highV * self.high_speed_curv_factor])
 
     # As the curve gets bigger, we will need a little boost to the signal to to not understeer
     self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])

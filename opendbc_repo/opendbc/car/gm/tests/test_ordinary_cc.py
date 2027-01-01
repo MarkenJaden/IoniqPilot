@@ -2,8 +2,9 @@ import unittest
 import numpy as np
 
 from opendbc.car.gm.tests.test_ascm_intercept import params
-from opendbc.car.gm.values import CAR, ORDINARY_CC_CAR, is_ordinary_cc_profile, CruiseButtons, GMFlags
-from opendbc.car.gm.ordinary_cc import button_request, ButtonCadence, policy_for
+from opendbc.car.gm.values import CAR, ORDINARY_CC_CAR, XT5_CC_WORD, is_ordinary_cc_profile, CruiseButtons, GMFlags
+from opendbc.car.gm.cc_longitudinal import gm_cc_button_request
+from opendbc.car.gm.ordinary_cc import ButtonCadence, policy_for
 from opendbc.car.gm.feature_capabilities import longitudinal_supported
 from opendbc.car.gm.lateral import lane_centering_supported
 from opendbc.car.gm.aol import qualified_gm
@@ -89,12 +90,12 @@ class TestOrdinaryCc(unittest.TestCase):
       self.assertEqual(cp.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
 
   def test_actual_final_configuration_and_shared_owners(self):
-    self.assertEqual(len(ORDINARY_CC_CAR), 8)
+    self.assertEqual(len(ORDINARY_CC_CAR), 9)
     for identity in ORDINARY_CC_CAR:
       for release in (False, True):
         for alpha in (False, True):
           cp = params(identity, alpha=alpha, release=release)
-          self.assertEqual(cp.safetyConfigs[0].safetyParam, 0xC160)
+          self.assertEqual(cp.safetyConfigs[0].safetyParam, XT5_CC_WORD if identity == CAR.CADILLAC_XT5_CC else 0xC160)
           self.assertTrue(cp.openpilotLongitudinalControl)
           self.assertFalse(cp.pcmCruise)
           self.assertFalse(cp.alphaLongitudinalAvailable)
@@ -152,15 +153,63 @@ class TestOrdinaryCc(unittest.TestCase):
       self.assertTrue(states[0].canValid, identity)
       self.assertTrue(states[1].canValid, identity)
 
+  def test_no_lead_deadzone_at_max(self):
+    from opendbc.car.gm.bolt_cc import BoltCcOwner, BoltCcProfile, IDS
+    for metric in (False, True):
+      for accel, cap, lead, expected in (
+        (-.25, 100., False, CruiseButtons.INIT),
+        (.5, 100., False, CruiseButtons.INIT),
+        (-.5, 100., True, CruiseButtons.DECEL_SET),
+        (-.25, 90., False, CruiseButtons.DECEL_SET),
+        (.5, 105., False, CruiseButtons.RES_ACCEL),
+        (-1., 100., True, CruiseButtons.DECEL_SET),
+      ):
+        args = (100. / 3.6, 100. / 3.6, accel)
+        self.assertEqual(gm_cc_button_request(*args, cap, lead, metric, min_enable=10.73)[0], expected)
+        for identity in IDS:
+          owner = BoltCcOwner(BoltCcProfile(identity))
+          self.assertEqual(owner.request(*args, metric, cruise_kph=cap, adjustment_active=lead)[0], expected)
+      self.assertEqual(gm_cc_button_request(11., 11., -2., 39.6, False, metric, min_enable=10.73)[0], CruiseButtons.CANCEL)
+
   def test_button_request_and_observed_counter_burst(self):
-    self.assertEqual(button_request(20, 19, .4, 10.72896, True)[0], CruiseButtons.RES_ACCEL)
-    self.assertEqual(button_request(20, 22, -.4, 10.72896, True)[0], CruiseButtons.DECEL_SET)
+    self.assertEqual(gm_cc_button_request(20, 19, .4, 0., False, True, min_enable=10.72896)[0], CruiseButtons.RES_ACCEL)
+    self.assertEqual(gm_cc_button_request(20, 22, -.4, 0., False, True, min_enable=10.72896)[0], CruiseButtons.DECEL_SET)
     cadence = ButtonCadence(True)
     self.assertFalse(cadence.ready(30, 0, CruiseButtons.RES_ACCEL, .2))
     self.assertTrue(cadence.ready(31, 0, CruiseButtons.RES_ACCEL, .2))
     self.assertFalse(cadence.ready(32, 0, CruiseButtons.RES_ACCEL, .2))
     self.assertFalse(cadence.ready(33, 1, CruiseButtons.RES_ACCEL, .2))
     self.assertTrue(cadence.ready(34, 1, CruiseButtons.RES_ACCEL, .2))
+
+  def test_xt5_sends_speed_buttons_with_forward_transmission_and_unsupported_wheel_directions(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import Bus, structs
+    from opendbc.car.gm.interface import CarInterface
+    from opendbc.car.gm.values import DBC
+    cp = params(CAR.CADILLAC_XT5_CC)
+    packer = CANPacker(DBC[cp.carFingerprint][Bus.pt])
+    command = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    for accel, expected in ((.5, CruiseButtons.RES_ACCEL), (-.5, CruiseButtons.DECEL_SET)):
+      command.actuators.accel = accel
+      ci = CarInterface(cp)
+      seen = False
+      for tick in range(120):
+        now = 1_000_000_000 + tick * 10_000_000
+        # Keep the selector in D while the transmission briefly reports Shifting.
+        transmission = 9 if 30 <= tick < 80 else 11
+        frames = [f for f in qualified_frames(packer, tick % 4) if f[0] not in (0x1F5, 0x34A, 0x3D1)]
+        frames += [packer.make_can_msg('ECMPRDNL2', 0, {'PRNDL2': 4, 'TransmissionState': transmission}),
+                   packer.make_can_msg('EBCMWheelSpdRear', 0, {'RLWheelSpd': 60, 'RRWheelSpd': 60, 'RLWheelDir': 3, 'RRWheelDir': 3}),
+                   packer.make_can_msg('ECMCruiseControl', 0, {'CruiseActive': 1, 'CruiseSetSpeed': 60})]
+        ci.update([(now, frames)])
+        _, sends = ci.apply(command.as_reader(), now)
+        buttons = [(data[5] >> 4) & 7 for addr, data, bus in sends if addr == 0x1E1 and bus == 0]
+        self.assertTrue(all(button == expected for button in buttons), (tick, buttons))
+        if transmission != 9:
+          self.assertFalse(buttons, tick)
+        if transmission == 9:
+          seen |= bool(buttons)
+      self.assertTrue(seen, expected)
 
   def test_xt4_burst_strict_native_interval_and_nominal_cadence(self):
     from opendbc.can import CANPacker
@@ -462,7 +511,7 @@ class TestOrdinaryCc(unittest.TestCase):
         card.volt_cc_source_floor_ns = 0
         with patch.object(card, 'volt_cc_control_current', return_value=True):
           card.controls_update(structs.CarState(canValid=False), structs.CarControl())
-        self.assertTrue(ci.CC.volt_cc_metric)
+        self.assertTrue(ci.CC.gm_cc_metric)
 
 
 def malibu_hybrid_params(*, pedal=False, removed=False, alternate=False, radar=False, release=False):

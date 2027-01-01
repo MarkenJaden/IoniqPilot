@@ -24,10 +24,10 @@ navigate("/settings"); navigate("/appearance"); navigate("/theme_maker")
 navigateBack(); assert.equal(route.path, "/appearance")
 navigateBack(); assert.equal(route.path, "/settings")
 history.forward(); assert.equal(route.path, "/appearance")
-navigate("/cameras"); navigate("/cameras/pip")
-navigateBack(); assert.equal(route.path, "/cameras")
+navigate("/controls/category/cameras"); navigate("/cameras/pip")
+navigateBack(); assert.equal(route.path, "/controls/category/cameras")
 const length = entries.length
-navigate("/cameras"); assert.equal(entries.length, length)
+navigate("/controls/category/cameras"); assert.equal(entries.length, length)
 
 let returned = 0, cancelled = 0
 const settings = { busy: false, state: { data: { page: "standard/following" } }, initialPage: "hub", atSectionRoot: false,
@@ -86,7 +86,7 @@ const settingsView = route.view
 const props = {initialPage:'hub',initialSection:null,unauthorized() {}}
 const original = {...SettingsPage.setup(props), ...props}
 Object.assign(original.state, {data:{page:'pip',rows:[{value:'old device value'}]},
-  section:'visual',query:'camera',searchOpen:true,parents:['hub']})
+  section:'visual',parents:['hub']})
 settingsView.scroll = {x:0,y:720}
 SettingsPage.beforeUnmount.call(original)
 assert(!JSON.stringify(settingsView).includes('old device value'))
@@ -97,8 +97,6 @@ assert.equal(route.view, settingsView)
 const restored = {...SettingsPage.setup(props), ...props, mode:'local'}
 assert.equal(restored.restoredPage, 'pip')
 assert.equal(restored.state.section, 'visual')
-assert.equal(restored.state.query, 'camera')
-assert.equal(restored.state.searchOpen, true)
 assert.deepEqual(restored.state.parents, ['hub'])
 assert.equal(restored.state.data, null, 'saved settings are always read again')
 const positions = []

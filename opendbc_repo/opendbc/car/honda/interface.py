@@ -6,12 +6,16 @@ from opendbc.can.dbc import DBC as CANDBC
 from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
+from opendbc.car.honda.canfd_longitudinal import CANFD_DTC_ADDRS, CANFD_LONG_CARS
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, MANUAL_TRANS_CARS, MODIFIED_EPS_FW, DBC
+from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, MANUAL_TRANS_CARS, MODIFIED_EPS_FW, DBC, \
+                                     is_accord_eps_angle_loop_fw
+from opendbc.car.lateral import MAX_LATERAL_ACCEL
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
 from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.read_dtcs import log_dtcs
 
 TransmissionType = structs.CarParams.TransmissionType
 RADARLESS_PORTS = frozenset((CAR.HONDA_FIT_4G, CAR.ACURA_INTEGRA, CAR.ACURA_ADX))
@@ -27,8 +31,15 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed, *, faster_takeoffs=False):
     if CP.flags & HondaFlags.BOSCH:
+      if CP.carFingerprint in CANFD_LONG_CARS:
+        # the CAN FD long controller and the panda cap the command at 2.0 m/s^2: Faster Takeoffs must not let the PID
+        # wind up toward 3.5 m/s^2 that can never be applied
+        return CarControllerParams.BOSCH_ACCEL_MIN, CarControllerParams.BOSCH_ACCEL_MAX
       return CarControllerParams.BOSCH_ACCEL_MIN, ACCEL_MAX_TAKEOFF if faster_takeoffs else CarControllerParams.BOSCH_ACCEL_MAX
     elif CP.flags & HondaFlags.GAS_INTERCEPTOR:
+      if faster_takeoffs and CP.carFingerprint == CAR.HONDA_ODYSSEY:
+        upper = np.interp(current_speed, [5., 10.], [CarControllerParams.NIDEC_ACCEL_MAX, ACCEL_MAX_TAKEOFF])
+        return CarControllerParams.NIDEC_ACCEL_MIN, float(upper)
       return CarControllerParams.NIDEC_ACCEL_MIN, ACCEL_MAX_TAKEOFF if faster_takeoffs else CarControllerParams.NIDEC_ACCEL_MAX
     else:
       # NIDECs don't allow acceleration near cruise_speed,
@@ -53,8 +64,12 @@ class CarInterface(CarInterfaceBase):
       # Disable the radar and let openpilot control longitudinal
       # WARNING: THIS DISABLES AEB!
       # If Bosch radarless, this blocks ACC messages from the camera
-      # TODO: get radar disable working on Bosch CANFD
-      ret.alphaLongitudinalAvailable = not (ret.flags & HondaFlags.BOSCH_CANFD) and not (candidate in RADARLESS_PORTS and is_release)
+      # Bosch CAN FD: the radar disable is deferred to CarController (see canfd_longitudinal.py), so far only on the
+      # Accord 11G, and never on release branches
+      if ret.flags & HondaFlags.BOSCH_CANFD:
+        ret.alphaLongitudinalAvailable = candidate in CANFD_LONG_CARS and not is_release
+      else:
+        ret.alphaLongitudinalAvailable = not (candidate in RADARLESS_PORTS and is_release)
       ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
       ret.pcmCruise = not ret.openpilotLongitudinalControl
     else:
@@ -76,6 +91,8 @@ class CarInterface(CarInterfaceBase):
 
     if 0x184 in fingerprint[CAN.pt]:
       ret.flags |= HondaFlags.HYBRID.value
+      if candidate == CAR.HONDA_CLARITY:
+        ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.NIDEC_HYBRID.value
 
     if candidate in MANUAL_TRANS_CARS and all(msg not in fingerprint[CAN.pt] for msg in (0x191, 0x1A3)):
       ret.transmissionType = TransmissionType.manual
@@ -100,7 +117,12 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
 
     eps_observations = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
-    modified_eps = any(b"," in fw.fwVersion for fw in eps_observations)
+    # Accord angle-loop EPS firmware (39990-TVA,A16<letter>): the EPS closes the angle loop and openpilot sends the
+    # setpoint.  Not a torque-modified EPS, so it is kept out of the MODIFIED_EPS_FW allow-list check below (which would
+    # otherwise make the car dashcam-only).  Every EPS response must be the family; a mixed read falls through to it.
+    eps_angle_loop_fw = (candidate == CAR.HONDA_ACCORD and len(eps_observations) > 0 and
+                         all(is_accord_eps_angle_loop_fw(fw.fwVersion) for fw in eps_observations))
+    modified_eps = not eps_angle_loop_fw and any(b"," in fw.fwVersion for fw in eps_observations)
     eps_modified = bool(modified_eps) and all(
       fw.address == 0x18DA30F1 and fw.subAddress == 0 and
       fw.fwVersion in MODIFIED_EPS_FW.get(candidate, ()) for fw in eps_observations)
@@ -121,10 +143,28 @@ class CarInterface(CarInterfaceBase):
 
     elif candidate == CAR.HONDA_ACCORD:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = ([[0.3], [0.09]] if eps_modified else [[0.6], [0.18]])
+      if eps_angle_loop_fw:
+        # angle-loop EPS firmware: the EPS closes the angle loop, openpilot sends the setpoint
+        ret.flags |= HondaFlags.EPS_ANGLE_LOOP_FW.value
+        ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.ACCORD_ANGLE.value
+        ret.steerControlType = structs.CarParams.SteerControlType.angle
+        ret.steerActuatorDelay = CarControllerParams.ANGLE_STEER_ACTUATOR_DELAY
+        # The torque fit's MAX_LAT_ACCEL_MEASURED (0.32 m/s^2) means nothing to an angle setpoint; the onroad torque
+        # bar divides by this, so normalise it by the angle limit instead (3.589 m/s^2, where the setpoint clamp binds).
+        # Measured engaged hands-off over 35 routes: p99.9 3.46 m/s^2, per-route maxima 3.4-4.1. Only the bar and the
+        # car docs read maxLateralAccel; no controller or torque tune does.
+        ret.maxLateralAccel = MAX_LATERAL_ACCEL
+      elif not docs and not eps_observations:
+        # EPS fw unread: an angle-loop EPS would ignore torque frames (engaged, no steering, no alert), so fault instead.
+        # Note: upstream lists this EPS as non-essential (lost without comma power); such an Accord faults here too.
+        ret.flags |= HondaFlags.EPS_FW_UNREAD.value
 
     elif candidate == CAR.HONDA_ACCORD_11G:
-      ret.longitudinalActuatorDelay = 0.05
-      ret.steerActuatorDelay = 0.3
+      # measured on alpha long drives: aEgo follows the accel command 0.14-0.44 s later (median ~0.2 s, aEgo filter
+      # included); classic Bosch uses 0.5
+      ret.longitudinalActuatorDelay = 0.25
+      # lagd starts from this + 0.2 s and learned 0.27-0.30 s on every drive
+      ret.steerActuatorDelay = 0.1
       ret.lateralTuning.init("pid")
       ret.lateralTuning.pid.kf = 0.000035
       ret.lateralTuning.pid.kpBP = [0.0]
@@ -187,7 +227,7 @@ class CarInterface(CarInterfaceBase):
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.2], [0.06]]
 
     elif candidate == CAR.HONDA_ODYSSEY:
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.28], [0.08]]
+      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = ([[0.30], [0.10]] if eps_modified else [[0.28], [0.08]])
 
     elif candidate == CAR.HONDA_ODYSSEY_TWN:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.28], [0.08]]
@@ -265,6 +305,15 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def init(CP, can_recv, can_send, communication_control=None):
     if CP.flags & HondaFlags.BOSCH and not (CP.flags & HondaFlags.BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
+      if communication_control is None and CP.flags & HondaFlags.BOSCH_CANFD:
+        # CAN FD: the radar silencing is deferred to CarController until the relay is confirmed open. init() runs while
+        # the panda is still in the ELM327 safety mode, and silencing the radar from here raced the safety-mode switch:
+        # openpilot's replacement ACC_CONTROL stream was blocked until the switch landed.
+        #
+        # Stored DTCs are only read and logged, never cleared: they belong to the car, and a fault they cause has to
+        # stay visible.
+        log_dtcs(can_recv, can_send, CanBus(CP).pt, CANFD_DTC_ADDRS)
+        return
       # 0x80 silences response
       if communication_control is None:
         communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX,

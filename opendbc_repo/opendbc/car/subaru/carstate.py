@@ -3,12 +3,18 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs, create_button_events
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.stock_aol import qualified as stock_aol_qualified
+from opendbc.car.subaru.values import CAR, DBC, CanBus, FROGGER_ANGLE_SIBLINGS, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
 # 8-speed Lineartronic CVT simulated paddle-shift ratios 1..8 on 0x48 Transmission.Gear
 # (bits 0..2 = 0b001 Drive range, bits 3..6 = simulated gear 1..8 or 0 in shift transition, bit 7 = manual mode)
 SUBARU_CVT_MANUAL_GEARS = frozenset({129, 137, 145, 153, 161, 169, 177, 185, 193})
+# Drive range with ratio zero, with either state of the manual-mode bit.
+PADDLE_TRANSITION_GEARS = (1, 129)
+PADDLE_EXIT_WINDOW_NS = 2_000_000_000
+PADDLE_TRANSITION_PAUSE_NS = 150_000_000
+PADDLE_RATIO_HANDOFF_NS = 400_000_000
 
 
 class CarState(CarStateBase):
@@ -20,6 +26,9 @@ class CarState(CarStateBase):
     self.avh_sources = AvhSources() if avh_selected(CP) else None
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.shifter_values = can_define.dv["Transmission"]["Gear"]
+    self.paddle_ratio_ns = 0
+    self.paddle_transition_ns = 0
+    self.paddle_drive_ns = 0
 
     self.sng_sources = {}
     self.sng_source_valid = {}
@@ -63,6 +72,51 @@ class CarState(CarStateBase):
     else:
       self._lkas_mode_settle_frames = max(0, self._lkas_mode_settle_frames - 1)
     self._prev_aol_enabled = aol
+
+  def _paddle_transition_paused(self, parser: CANParser) -> bool:
+    gear_ns = parser.ts_nanos["Transmission"]["Gear"]
+    now_ns = parser.last_nonempty_nanos
+    if parser.bus_timeout or not 0 < gear_ns <= now_ns:
+      self.paddle_ratio_ns = self.paddle_transition_ns = 0
+      self.paddle_drive_ns = 0
+      return False
+
+    for gear in parser.vl_all["Transmission"]["Gear"]:
+      position = self.shifter_values.get(int(gear))
+      if position in ("1", "2", "3", "4", "5", "6"):
+        self.paddle_ratio_ns = gear_ns
+        self.paddle_drive_ns = 0
+        self.paddle_transition_ns = 0
+      elif position == "D":
+        self.paddle_drive_ns = gear_ns
+        self.paddle_transition_ns = 0
+      elif (not self.paddle_drive_ns and self.paddle_ratio_ns and
+            gear in (1, 129, 185, 193) and not parser.can_invalid_cnt and
+            self.paddle_ratio_ns <= gear_ns < self.paddle_ratio_ns + PADDLE_RATIO_HANDOFF_NS):
+        # Sam Yau (@iode), #351 / 9092885. A ratio can drop out before Drive.
+        # Only a real mapped ratio starts the window. Transition frames cannot renew it.
+        self.paddle_transition_ns = self.paddle_ratio_ns
+      elif gear in PADDLE_TRANSITION_GEARS and self.paddle_drive_ns:
+        from_paddle = 0 < self.paddle_ratio_ns <= gear_ns <= self.paddle_ratio_ns + PADDLE_EXIT_WINDOW_NS
+        # Manual-mode bit set, ratio still zero immediately after leaving Drive.
+        entering_paddle = (gear == 129 and parser.can_valid and
+                           0 < self.paddle_drive_ns <= gear_ns < self.paddle_drive_ns + PADDLE_TRANSITION_PAUSE_NS)
+        if not self.paddle_transition_ns and (from_paddle or entering_paddle):
+          self.paddle_transition_ns = gear_ns
+          self.paddle_ratio_ns = 0
+      else:
+        self.paddle_ratio_ns = self.paddle_transition_ns = 0
+        self.paddle_drive_ns = 0
+
+    # Report the transition as a paddle pause so both Card and SelfdriveD
+    # withdraw steering until the transmission reports Drive again.
+    ratio_handoff = self.paddle_transition_ns and not self.paddle_drive_ns
+    if ratio_handoff and (now_ns - gear_ns > 100_000_000 or parser.can_invalid_cnt):
+      self.paddle_transition_ns = self.paddle_ratio_ns = 0
+      return False
+    pause_ns = PADDLE_RATIO_HANDOFF_NS if ratio_handoff else PADDLE_TRANSITION_PAUSE_NS
+    return bool(0 < self.paddle_transition_ns <= now_ns < self.paddle_transition_ns + pause_ns and
+                stock_aol_qualified(self.CP, marked_only=True))
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -108,11 +162,14 @@ class CarState(CarStateBase):
 
     cp_transmission = cp_alt if self.CP.flags & SubaruFlags.HYBRID else cp
     can_gear = int(cp_transmission.vl["Transmission"]["Gear"])
-    if self.CP.carFingerprint == CAR.SUBARU_LEGACY_2025 and can_gear in SUBARU_CVT_MANUAL_GEARS:
+    if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025} and can_gear in SUBARU_CVT_MANUAL_GEARS:
       ret.gearShifter = structs.CarState.GearShifter.manumatic
-    elif self.CP.carFingerprint == CAR.SUBARU_IMPREZA_2020 and self.shifter_values.get(can_gear) in ("1", "2", "3", "4", "5", "6"):
+    elif self.CP.carFingerprint == CAR.SUBARU_IMPREZA_2020 and (
+      self._paddle_transition_paused(cp_transmission) or
+      self.shifter_values.get(can_gear) in ("1", "2", "3", "4", "5", "6")
+    ):
       ret.gearShifter = structs.CarState.GearShifter.manumatic
-    elif self.CP.carFingerprint == CAR.SUBARU_LEGACY_2025 and can_gear == 0:
+    elif self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025} and can_gear == 0:
       ret.gearShifter = structs.CarState.GearShifter.neutral
     else:
       ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))
@@ -140,7 +197,7 @@ class CarState(CarStateBase):
     cp_cruise = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp
     cp_es_brake = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp_cam
     soft_disable = False
-    if self.CP.carFingerprint == CAR.SUBARU_LEGACY_2025:
+    if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025}:
       soft_disable = cp_cam.vl["ES_DashStatus"].get("Cruise_Soft_Disable", 0) != 0
 
     if self.CP.carFingerprint in (CAR.SUBARU_CROSSTREK_2025, CAR.SUBARU_IMPREZA_2025, CAR.SUBARU_LEGACY_2025,
@@ -188,7 +245,7 @@ class CarState(CarStateBase):
       self.es_lkas_state_msg = copy.copy(cp_cam.vl["ES_LKAS_State"])
       self.es_brake_msg = copy.copy(cp_es_brake.vl["ES_Brake"])
 
-      if self.CP.carFingerprint == CAR.SUBARU_LEGACY_2025:
+      if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025}:
         cam_lkas_toggle = int(self.es_lkas_state_msg.get("LKAS_Dash_State", 0)) > 0
         steer_fault = bool(ret.steerFaultTemporary or ret.steerFaultPermanent)
         lkas_pressed = False

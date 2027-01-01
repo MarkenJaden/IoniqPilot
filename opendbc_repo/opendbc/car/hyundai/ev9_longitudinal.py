@@ -310,9 +310,10 @@ def candidate(stock, *, enabled, is_release):
 
 
 def qualified(cp):
+  from opendbc.car.hyundai.adas_drv_interceptor import base_safety_param
   if (cp.carFingerprint != CAR.KIA_EV9 or not cp.openpilotLongitudinalControl or cp.pcmCruise or
       cp.alternativeExperience not in (0, 32) or
-      not cp.alphaLongitudinalAvailable or len(cp.safetyConfigs) != 1 or cp.safetyConfigs[0].safetyParam != LONG_PARAM):
+      not cp.alphaLongitudinalAvailable or len(cp.safetyConfigs) != 1 or base_safety_param(cp.safetyConfigs[0].safetyParam) != LONG_PARAM):
     return False
   if type(cp) in (_DynamicStructBuilder, _DynamicStructReader) and cp.schema == structs.CarParams.schema:
     return metadata_qualified(cp)
@@ -334,7 +335,7 @@ class LegacyAngleEnvelope:
     return curvature * 2.75600004196167 * 13.699999809265137 * (1.0 - (-0.0006085930193026732) * speed ** 2)
 
 
-def lateral_request_allowed(control, state, angle_fault, *, independent=False):
+def lateral_request_allowed(control, state, angle_fault, *, independent=False, gas_ok=False):
   """Host half of the existing exact5c95 native actuation predicates.
 
   The paired exact EV9 AOL profile may request lateral-only control. Its
@@ -345,4 +346,4 @@ def lateral_request_allowed(control, state, angle_fault, *, independent=False):
   return ((control.enabled or (independent and control.latActive)) and state.canValid and not state.canTimeout and not state.standstill and
           state.gearShifter == structs.CarState.GearShifter.drive and
           not (state.steerFaultTemporary or state.steerFaultPermanent or angle_fault) and
-          ((independent and control.latActive) or not (state.brakePressed or state.gasPressed)))
+          ((independent and control.latActive) or not (state.brakePressed or (state.gasPressed and not gas_ok))))

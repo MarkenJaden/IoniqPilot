@@ -4,8 +4,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 
-from opendbc.car.mock.values import CAR as MOCK
-from opendbc.car.values import PLATFORMS
 from openpilot.starpilot.saved_document import WriteResult, commit_exact
 from openpilot.starpilot.saved_source import read_saved
 
@@ -30,7 +28,20 @@ class SelectionSnapshot:
   platform: str | None
 
 
+def dashcam_choice() -> VehicleChoice | None:
+  from openpilot.starpilot.zerog import active
+  vehicle = active().get("vehicle.json")
+  if isinstance(vehicle, dict) and vehicle.get("mode") == "dashcam" and str(vehicle.get("platform")).startswith("ZEROG_"):
+    try:
+      return VehicleChoice(vehicle["platform"], vehicle["make"], f'{vehicle["make"]} {vehicle["model"]} {vehicle["year"]} (Dashcam Mode)')
+    except KeyError:
+      return None
+  return None
+
+
 def choices() -> tuple[VehicleChoice, ...]:
+  from opendbc.car.mock.values import CAR as MOCK
+  from opendbc.car.values import PLATFORMS
   result = []
   for platform, member in PLATFORMS.items():
     if platform == MOCK.MOCK:
@@ -46,12 +57,25 @@ def choices() -> tuple[VehicleChoice, ...]:
       label = "Subaru Crosstrek 2018-19"
     elif platform == "HYUNDAI_ELANTRA_HEV_2024":
       label = "Hyundai Elantra Hybrid 2024-2026"
+    elif platform == "HYUNDAI_TUCSON_4TH_GEN":
+      label = "Hyundai Tucson 2022-24"
     result.append(VehicleChoice(platform, make, label))
+  if extra := dashcam_choice():
+    result.append(extra)
   return tuple(sorted(result, key=lambda item: (item.make, item.label, item.platform)))
 
 
+def _registered(platform: str) -> bool:
+  from opendbc.car.mock.values import CAR as MOCK
+  from opendbc.car.values import PLATFORMS
+  if type(platform) is str and platform.startswith("ZEROG_"):
+    choice = dashcam_choice()
+    return choice is not None and choice.platform == platform
+  return type(platform) is str and platform in PLATFORMS and platform != MOCK.MOCK
+
+
 def encode(platform: str | None) -> bytes:
-  if platform is not None and (type(platform) is not str or platform not in PLATFORMS or platform == MOCK.MOCK):
+  if platform is not None and not _registered(platform):
     raise ValueError('unregistered vehicle')
   return json.dumps({'version': VERSION, 'platform': platform}, separators=(',', ':'), sort_keys=True).encode()
 
@@ -72,7 +96,7 @@ def decode(raw: bytes | None) -> str | None:
   if type(document) is not dict or set(document) != {'version', 'platform'} or type(document['version']) is not int or document['version'] != VERSION:
     raise ValueError('invalid vehicle selection')
   platform = document['platform']
-  if platform is not None and (type(platform) is not str or platform not in PLATFORMS or platform == MOCK.MOCK):
+  if platform is not None and not _registered(platform):
     raise ValueError('unregistered vehicle')
   return platform
 
@@ -88,11 +112,17 @@ def read_selection(params) -> SelectionSnapshot:
 
 
 def startup_candidate(params, *, developer_fingerprint: bool = False) -> str | None:
+  snapshot = read_selection(params)
+  if snapshot.platform and snapshot.platform.startswith("ZEROG_"):
+    from opendbc.car.mock.values import CAR as MOCK
+    return MOCK.MOCK
   if developer_fingerprint:
     return None
-  snapshot = read_selection(params)
   # Invalid saved intent must not quietly select a different car through CAN.
-  return snapshot.platform if snapshot.readable and snapshot.valid else MOCK.MOCK
+  if snapshot.readable and snapshot.valid:
+    return snapshot.platform
+  from opendbc.car.mock.values import CAR as MOCK
+  return MOCK.MOCK
 
 
 class VehicleSelectionOwner:

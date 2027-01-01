@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 from openpilot.starpilot.curve_speed.runtime import DriverEvent, Frame, Runtime
 from openpilot.starpilot.curve_speed.status import StatusPublisher, observation
-from openpilot.starpilot.curve_speed.target import CurveProfile
+from openpilot.starpilot.curve_speed.target import ComfortShape, CurveProfile, evaluate
 
 
 BASE = 10_000_000_000
@@ -26,6 +26,76 @@ def arm_selected(rt: Runtime) -> None:
 
 
 class TestCurveRuntime(unittest.TestCase):
+  def test_vehicle_comfort_shape_owns_the_envelope(self):
+    shape = ComfortShape((0.0026, 0.006), (2.0, 1.8))
+    learned, shaped = Runtime(enabled=True), Runtime(enabled=True)
+    shaped.comfort_shape = shape
+    for n in range(1, 60):
+      now = BASE + n * 50_000_000
+      profile = CurveProfile((0.0, 0.0015), (0.0, 20.0), now, (35.0, 35.0))
+      item = frame(n, profile=profile, cruise_mps=37.0, ego_mps=35.0, measured_curvature=0.0)
+      before, after = learned.step(item), shaped.step(item)
+      assert before.candidate_mps == evaluate(profile, learned.curve, 37.0).speed_mps
+      assert after.candidate_mps == evaluate(profile, shape, 37.0).speed_mps
+    assert before.ceiling_mps is not None and before.ceiling_mps < 35.0
+    assert after.ceiling_mps is None and after.candidate_mps is not None and after.candidate_mps >= 36.5
+
+  def test_runaway_plan_points_do_not_lower_the_ceiling(self):
+    runaway, reachable = Runtime(enabled=True), Runtime(enabled=True)
+    for n in range(1, 60):
+      now = BASE + n * 50_000_000
+      far = runaway.step(frame(n, profile=CurveProfile((0.0, 0.01), (0.0, 150.0), now, (35.0, 41.0)), cruise_mps=37.0,
+                               ego_mps=35.0, measured_curvature=0.0))
+      real = reachable.step(frame(n, profile=CurveProfile((0.0, 0.01), (0.0, 150.0), now, (35.0, 39.0)), cruise_mps=37.0,
+                                  ego_mps=35.0, measured_curvature=0.0))
+    assert far.candidate_mps == 37.0 and far.ceiling_mps is None
+    assert real.ceiling_mps is not None and real.ceiling_mps < 35.0
+
+  def test_clear_road_cruise_raise_is_not_a_ceiling(self):
+    rt = Runtime(enabled=True)
+    cruise = 15.0
+    for n in range(1, 120):
+      if n >= 28 and n % 14 == 0:
+        cruise += 5 / 3.6
+      straight = CurveProfile((0.0,), (0.0,), BASE + n * 50_000_000)
+      self.assertIsNone(rt.step(frame(n, profile=straight, cruise_mps=cruise, ego_mps=14.0, measured_curvature=0.0)).ceiling_mps)
+
+  def test_curve_right_after_cruise_raise_keeps_its_ceiling(self):
+    rt = Runtime(enabled=True)
+    for n in range(1, 40):
+      now = BASE + n * 50_000_000
+      profile = CurveProfile((0.0,), (0.0,), now) if n < 22 else CurveProfile((0.008,), (50.0,), now)
+      cruise = 20.0 + (5 / 3.6 if n >= 21 else 0.0)
+      ceiling = rt.step(frame(n, profile=profile, cruise_mps=cruise, ego_mps=19.0, measured_curvature=0.0)).ceiling_mps
+      if n == 21:
+        self.assertIsNone(ceiling)
+        self.assertTrue(rt.cruise_lag)
+      if n >= 22:
+        self.assertIsNotNone(ceiling)
+        self.assertEqual(ceiling, rt.filter.target)
+
+  def test_cruise_raise_during_curve_release_keeps_its_ceiling(self):
+    rt = Runtime(enabled=True)
+    for n in range(1, 40):
+      now = BASE + n * 50_000_000
+      profile = CurveProfile((0.008,), (50.0,), now) if 20 <= n < 25 else CurveProfile((0.0,), (0.0,), now)
+      cruise = 20.0 + (5 / 3.6 if n >= 26 else 0.0)
+      result = rt.step(frame(n, profile=profile, cruise_mps=cruise, ego_mps=20.0, measured_curvature=0.0))
+      self.assertFalse(rt.cruise_lag)
+      if n >= 26 and rt.filter.target is not None and rt.filter.target < cruise - 0.5:
+        self.assertEqual(result.ceiling_mps, rt.filter.target)
+
+  def test_stale_frames_restart_clear_road_wait(self):
+    rt = Runtime(enabled=True)
+    for n in range(1, 30):
+      rt.step(frame(n, profile=CurveProfile((0.0,), (0.0,), BASE + n * 50_000_000), cruise_mps=15.0, ego_mps=14.0,
+                    measured_curvature=0.0))
+    rt.step(frame(30, inputs_fresh=False, cruise_mps=15.0, ego_mps=14.0, measured_curvature=0.0))
+    self.assertEqual(rt.clear_ns, 0)
+    rt.step(frame(31, profile=CurveProfile((0.0,), (0.0,), BASE + 31 * 50_000_000), cruise_mps=15.0 + 5 / 3.6,
+                  ego_mps=14.0, measured_curvature=0.0))
+    self.assertFalse(rt.cruise_lag)
+
   def test_disabled_diagnostic_has_no_authority(self):
     result = Runtime(enabled=False).step(frame(1))
     assert result.candidate_mps is not None

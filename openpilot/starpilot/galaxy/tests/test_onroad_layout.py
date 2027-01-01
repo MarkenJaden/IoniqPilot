@@ -29,6 +29,53 @@ class TestOnroadLayoutOwner(unittest.TestCase):
     first['enabled'] = not first['enabled']
     return {'revision': snapshot['revision'], 'document': document}
 
+  @patch("openpilot.starpilot.galaxy.zerog_panels.running")
+  def test_road_card_layout_tracks_active_views_across_updates(self, running):
+    view = {"surface": "road", "id": "status", "title": "Status", "when": "show", "position": "right"}
+    settings = {"show": True}
+    item = {"id": "sample", "name": "Sample", "source": "owner/repo", "manifest": "v1", "settingValues": settings,
+            "port": {"extension": {"views": [view, {"surface": "home", "id": "other"}]}}}
+    running.return_value = [item]
+    snap = self.owner.snapshot()
+    doc = snap["document"]
+    profiles = snap["metadata"]["profiles"]
+    key, = doc["layouts"]["large"].keys() - default_document()["layouts"]["large"].keys()
+    self.assertEqual(profiles["compact"]["widgets"][key]["label"], "ZeroG · Status")
+    self.assertEqual(doc["layouts"]["compact"][key], {"x": 162, "y": 102, "enabled": True})
+    self.assertEqual(doc["layouts"]["large"][key], {"x": 942, "y": 64, "enabled": True})
+    doc["widgetOrder"] = {"large": list(reversed(profiles["large"]["widgetOrder"]))}
+    doc["layouts"]["large"][key].update(x=501, y=360)
+    doc["layouts"]["compact"][key]["enabled"] = False
+    self.assertTrue(snap["defaults"]["layouts"]["compact"][key]["enabled"])
+    self.owner.save({"revision": snap["revision"], "document": doc}, session_valid=lambda: True)
+    item["manifest"] = "v2"
+    view["title"] = "New name"
+    saved = self.owner.snapshot()
+    self.assertEqual(saved["document"], doc)
+    self.assertEqual(saved["metadata"]["profiles"]["large"]["widgets"][key]["cardTitle"], "New name")
+    settings["show"] = False
+    disabled = self.owner.snapshot()
+    self.assertNotIn(key, disabled["document"]["widgetOrder"]["large"])
+    self.assertNotIn(key, disabled["metadata"]["profiles"]["compact"]["widgets"])
+    with self.assertRaises(LayoutChanged):
+      self.owner.save({"revision": saved["revision"], "document": doc}, session_valid=lambda: True)
+    with self.assertRaises(ValueError):
+      self.owner.save({"revision": disabled["revision"], "document": doc}, session_valid=lambda: True)
+    disabled["document"]["layouts"]["large"]["driver_monitor"]["x"] = 300
+    self.owner.save({"revision": disabled["revision"], "document": disabled["document"]}, session_valid=lambda: True)
+    settings["show"] = True
+    item["source"] = "other/repo"
+    replacement = self.owner.snapshot()
+    self.assertNotIn(key, replacement["document"]["layouts"]["large"])
+    self.assertIn("zerog_", replacement["document"]["widgetOrder"]["large"][-1])
+    item["source"] = "owner/repo"
+    restored = self.owner.snapshot()
+    for name in ("compact", "large"):
+      self.assertEqual(restored["document"]["layouts"][name][key], doc["layouts"][name][key])
+    doc["layouts"]["compact"][key]["x"] = 335
+    with self.assertRaises(ValueError):
+      self.owner.save({"revision": saved["revision"], "document": doc}, session_valid=lambda: True)
+
   def test_defaults_and_profile_edits_survive_independent_saves(self):
     initial = self.owner.snapshot()
     self.assertTrue(initial['editable'])
@@ -100,6 +147,7 @@ class TestOnroadLayoutOwner(unittest.TestCase):
   def test_v1_read_is_non_mutating_and_widget_colors_save_with_source_revision(self):
     old = default_document()
     old['version'] = 1
+    old['layouts']['large']['cruise_limits'].update(x=88, y=75)
     del old['layouts']['large']['cem_gauge']  # Version 1 predates the CEM gauge.
     del old['widgetColors']
     del old['roadColors']
@@ -114,7 +162,8 @@ class TestOnroadLayoutOwner(unittest.TestCase):
     self.assertTrue(snapshot['valid'])
     self.assertEqual(path.read_bytes(), raw)
     expected_layouts = copy.deepcopy(old['layouts'])
-    expected_layouts['large']['cem_gauge'] = default_document()['layouts']['large']['cem_gauge']
+    for key in ('cem_gauge', 'cruise_limits'):
+      expected_layouts['large'][key] = default_document()['layouts']['large'][key]
     for profile, placements in expected_layouts.items():
       placements['steering_wheel']['size'] = default_document()['layouts'][profile]['steering_wheel']['size']
     self.assertEqual(snapshot['document']['layouts'], expected_layouts)
@@ -249,7 +298,7 @@ class TestOnroadLayoutDisplay(unittest.TestCase):
     from unittest import mock
     with mock.patch('openpilot.starpilot.galaxy.onroad_layout.AppearanceOwner.apply', return_value=False):
       saved = self.save(snapshot, SignalMetrics='On')
-    self.assertEqual(saved['failed'], ['C4 amber signal border'])
+    self.assertEqual(saved['failed'], ['C4 turn signal animation'])
     self.assertEqual(Path(self.params.get_param_path('BlindSpotMetrics')).read_bytes(), b'bad')
     self.assertIsNotNone(self.params.get(PARAM_KEY), 'the layout itself still saved')
 
@@ -308,6 +357,24 @@ class TestOnroadLayoutHttp(unittest.TestCase):
     self.parked = False
     self.assertEqual(self.request('/api/ui/layout', {'revision': saved['revision'], 'document': saved['document']}, cookie)[0], 409)
     self.assertEqual(self.params.get(PARAM_KEY), default_document())
+
+  def test_border_width_persists_without_moving_widgets(self):
+    cookie = self.login()
+    _, snapshot, _ = self.request('/api/ui/layout', cookie=cookie)
+    request = {key: snapshot[key] for key in ('revision', 'document')}
+    initial = copy.deepcopy(request["document"])
+    request["document"]["borderWidth"] = 0
+    self.assertEqual(self.request('/api/ui/layout', request, cookie)[0], 400)
+    request["document"]["borderWidth"] = 60
+    code, saved, _ = self.request('/api/ui/layout', request, cookie)
+    self.assertEqual(saved["document"]["borderWidth"], 60)
+    self.assertEqual(saved["document"]["layouts"], initial["layouts"])
+    _, reread, _ = self.request('/api/ui/layout', cookie=cookie)
+    self.assertEqual(reread["document"]["borderWidth"], 60)
+    reset = {'revision': reread['revision'], 'document': {**reread['document'], 'borderWidth': 100}}
+    reset_code, reset_saved, _ = self.request('/api/ui/layout', reset, cookie)
+    self.assertEqual(reset_code, 200)
+    self.assertEqual(reset_saved['document'], {**initial, 'borderWidth': 100})
 
   def test_mutation_requires_origin_session_and_unique_fields(self):
     cookie = self.login()

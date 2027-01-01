@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 from openpilot.starpilot.galaxy.companion import phone_uplink_active
+from openpilot.starpilot.system.starport.projection_stream_lease import StreamLeaseReader
+from openpilot.starpilot.system.starport.settings import UPLOADS_PARAM
 
 import json
 import os
@@ -49,6 +51,13 @@ class FakeResponse:
     self.request = FakeRequest()
 
 
+if os.getenv("STARPILOT_ZEROG_SLOT"):
+  from openpilot.starpilot.software.zerog_policy import transfer_guard
+  defer_upload = transfer_guard()
+else:
+  defer_upload = None
+
+
 def get_directory_sort(d: str) -> list[str]:
   return [s.rjust(10, '0') for s in d.rsplit('--', 1)]
 
@@ -57,9 +66,15 @@ def listdir_by_creation(d: str) -> list[str]:
     return []
 
   try:
-    paths = [f for f in os.listdir(d) if os.path.isdir(os.path.join(d, f))]
-    paths = sorted(paths, key=get_directory_sort)
-    return paths
+    paths = []
+    with os.scandir(d) as entries:
+      for entry in entries:
+        try:
+          if entry.is_dir():
+            paths.append(entry.name)
+        except OSError:
+          continue
+    return sorted(paths, key=get_directory_sort)
   except OSError:
     cloudlog.exception("listdir_by_creation failed")
     return []
@@ -82,6 +97,7 @@ class Uploader:
     self.root = root
 
     self.params = Params()
+    self.streaming = StreamLeaseReader()
 
     try:
       os.nice(10)  # uploads are never urgent; stay out of the way of the cores AA and logging share
@@ -167,23 +183,33 @@ class Uploader:
       if priority_files and not priority_pending and logdir not in self.immediate_folders and logdir != "boot":
         self.settled[logdir] = dir_mtime
 
+  def projecting(self) -> bool:
+    """StarPort is showing on the car screen during a drive."""
+    return self.streaming() and not self.params.get_bool("IsOffroad")
+
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
-    upload_files = list(self.list_upload_files(metered))
-
-    for name, key, fn in upload_files:
-      if any(f in fn for f in self.immediate_folders):
-        return name, key, fn
-
-    for name, key, fn in upload_files:
-      if name in self.immediate_priority:
-        return name, key, fn
-
-    return None
+    # Keep Connect current during projection. Filter after scanning so a deferred
+    # camera file still counts as pending when deciding whether a route is settled.
+    qlogs_only = self.projecting()
+    # Finish the scan so the generator can settle completed routes.
+    priority = immediate = None
+    for candidate in self.list_upload_files(metered):
+      if qlogs_only and candidate[0] not in ("qlog", "qlog.zst"):
+        continue
+      if immediate is not None:
+        continue
+      for folder in self.immediate_folders:
+        if folder in candidate[2]:
+          immediate = candidate
+          break
+      if priority is None and candidate[0] in self.immediate_priority:
+        priority = candidate
+    return immediate or priority
 
   def do_upload(self, key: str, fn: str):
     def guard(*_):
-      if phone_uplink_active():
-        raise requests.exceptions.ConnectionError("Phone uplink forbids log uploads")
+      if phone_uplink_active() or (defer_upload and defer_upload()):
+        raise requests.exceptions.ConnectionError("Upload unavailable on this connection")
 
     guard()
     url_resp = self.api.get("v1.4/" + self.dongle_id + "/upload_url/", timeout=10, path=key, access_token=self.api.get_token())
@@ -259,7 +285,9 @@ class Uploader:
 
 
   def step(self, network_type: int, metered: bool) -> bool | None:
-    if phone_uplink_active():
+    if phone_uplink_active() or (defer_upload and defer_upload()):
+      return None
+    if self.projecting() and not self.params.get_bool(UPLOADS_PARAM):
       return None
     d = self.next_file_to_upload(metered)
     if d is None:
@@ -311,13 +339,9 @@ def main(exit_event: threading.Event | None = None) -> None:
         time.sleep(60 if offroad else 5)
       continue
 
-    # Android Auto shares the little cores with this process: while it is on and driving, scan gently.
-    from openpilot.starpilot.system.starport.settings import enabled as starport_enabled
-    quiet = not offroad and starport_enabled(params)
-    uploader.scan_pause = 0.01 if quiet else 0.0
     success = uploader.step(sm['deviceState'].networkType.raw, sm['deviceState'].networkMetered and not always_allow_uploads)
     if success is None:
-      backoff = 60 if offroad or quiet else 5  # nothing to send
+      backoff = 60 if offroad else 5  # nothing to send
     elif success:
       backoff = 0.1
     else:

@@ -1,4 +1,4 @@
-import unittest, array, time
+import unittest, array
 from tinygrad.helpers import mv_address
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.runtime.support.usb import USBMMIOInterface
@@ -38,20 +38,6 @@ class TestHCQIface(unittest.TestCase):
     sub[:] = values
     self.assertEqual(sub[:], values.tolist())
     self.assertEqual(self.mv[2:5].tolist(), values.tolist())
-
-  def test_speed(self):
-    start = time.perf_counter()
-    for i in range(10000):
-      self.mmio[3:100] = array.array('I', [i] * 97)
-      _ = self.mmio[3:100]
-    end = time.perf_counter()
-
-    mvstart = time.perf_counter()
-    for i in range(10000):
-      self.mv[3:100] = array.array('I', [i] * 97)
-      _ = self.mv[3:100].tolist()
-    mvend = time.perf_counter()
-    print(f"speed: hcq {end - start:.6f}s vs plain mv {mvend - mvstart:.6f}s")
 
 class TestUSBMMIOInterface(unittest.TestCase):
   def setUp(self):
@@ -100,6 +86,13 @@ class TestUSBMMIOInterface(unittest.TestCase):
     self.assertIsInstance(raw, bytes)
     self.assertEqual(list(raw), values)
     self.assertEqual(list(usb3.mem[4:8]), values)
+
+  def test_pcimem_view(self):
+    usb3 = MockUSB(bytearray(self.size))
+    mmio_pci = USBMMIOInterface(usb3, 0, self.size, fmt='B', pcimem=True)
+    mmio_pci[8:16] = [1, 2, 3, 4, 5, 6, 7, 8]
+    qword_view = mmio_pci.view(fmt='Q')[:]
+    self.assertEqual(qword_view[1], int.from_bytes(mmio_pci[8:16], 'little'))
 
 if __name__ == "__main__":
   unittest.main()

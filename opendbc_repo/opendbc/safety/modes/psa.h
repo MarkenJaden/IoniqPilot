@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_PSA_H
+#define SAFETY_MODES_PSA_H
 
 #include "opendbc/safety/declarations.h"
 
@@ -57,17 +58,22 @@ static uint32_t psa_compute_checksum(const CANPacket_t *msg) {
   return chk;
 }
 
+static bool psa_get_quality_flag_valid(const CANPacket_t *msg) {
+  // Only PSA_HS2_DYN_ABR_38D has quality flag checks enabled.
+  return (msg->data[0] != 0xFFU) || (msg->data[1] != 0xFFU);  // VITESSE_VEHICULE_ROUES != Invalid
+}
+
 static void psa_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, PSA_DYN_CMM, PSA_MAIN_BUS)) {
-    gas_pressed = msg->data[3] > 0U;  // P002_Com_rAPP
+    safety.gas_pressed = msg->data[3] > 0U;  // P002_Com_rAPP
   }
   if (msg_matches(msg, PSA_STEERING_ALT, PSA_MAIN_BUS)) {
     int angle_meas_new = to_signed((msg->data[0] << 8) | msg->data[1], 16);  // ANGLE
-    update_sample(&angle_meas, angle_meas_new);
+    update_sample(&safety.angle_meas, angle_meas_new);
   }
   if (msg_matches(msg, PSA_HS2_DYN_ABR_38D, PSA_MAIN_BUS)) {
     int speed = (msg->data[0] << 8) | msg->data[1];
-    vehicle_moving = speed > 0;
+    safety.vehicle_moving = speed > 0;
     UPDATE_VEHICLE_SPEED(speed * 0.01 * KPH_TO_MS);  // VITESSE_VEHICULE_ROUES
   }
 
@@ -76,22 +82,22 @@ static void psa_rx_hook(const CANPacket_t *msg) {
   }
 
   if (msg_matches(msg, PSA_DAT_BSI, PSA_CAM_BUS)) {
-    brake_pressed = (msg->data[0U] >> 5U) & 1U;  // P013_MainBrake
+    safety.brake_pressed = (msg->data[0U] >> 5U) & 1U;  // P013_MainBrake
   }
 }
 
 static bool psa_tx_hook(const CANPacket_t *msg) {
   static const AngleSteeringLimits PSA_STEERING_LIMITS = {
     .max_angle = 3900,
-    .angle_deg_to_can = 10,
-    .angle_rate_up_lookup = {
-      {0., 5., 25.},
-      {2.5, 1.5, .2},
-    },
-    .angle_rate_down_lookup = {
-      {0., 5., 25.},
-      {5., 2., .3},
-    },
+    .angle_deg_to_can = 10.0f,
+    .frequency = 20U,
+  };
+
+  // PSA_PEUGEOT_208
+  static const AngleSteeringParams PSA_STEERING_PARAMS = {
+    .slip_factor = -0.0006603473577153204f,  // calc_slip_factor(VM)
+    .steer_ratio = 17.6f,
+    .wheelbase = 2.54f,
   };
 
   // The TX list dispatches only PSA_LANE_KEEP_ASSIST on PSA_MAIN_BUS to this hook.
@@ -100,7 +106,7 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
   // TORQUE_FACTOR
   bool lka_active = ((msg->data[5] & 0xFEU) >> 1) == 100U;
 
-  return !steer_angle_cmd_checks(desired_angle, lka_active, PSA_STEERING_LIMITS);
+  return !steer_angle_cmd_checks_vm(desired_angle, lka_active, PSA_STEERING_LIMITS, PSA_STEERING_PARAMS);
 }
 
 static safety_config psa_init(uint16_t param) {
@@ -111,7 +117,7 @@ static safety_config psa_init(uint16_t param) {
 
   static const RxCheck psa_rx_checks[] = {
     {.msg = {{PSA_HS2_DAT_MDD_CMD_452, PSA_ADAS_BUS, 6, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                        // cruise state
-    {.msg = {{PSA_HS2_DYN_ABR_38D, PSA_MAIN_BUS, 8, 25U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                            // speed
+    {.msg = {{PSA_HS2_DYN_ABR_38D, PSA_MAIN_BUS, 8, 25U, .max_counter = 15U}, { 0 }, { 0 }}},                                                         // speed
     {.msg = {{PSA_STEERING_ALT, PSA_MAIN_BUS, 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // steering angle
     {.msg = {{PSA_STEERING, PSA_MAIN_BUS, 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},     // driver torque
     {.msg = {{PSA_DYN_CMM, PSA_MAIN_BUS, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},      // gas pedal
@@ -128,4 +134,7 @@ const safety_hooks psa_hooks = {
   .get_counter = psa_get_counter,
   .get_checksum = psa_get_checksum,
   .compute_checksum = psa_compute_checksum,
+  .get_quality_flag_valid = psa_get_quality_flag_valid,
 };
+
+#endif  // SAFETY_MODES_PSA_H

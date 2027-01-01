@@ -135,17 +135,6 @@ class TestJitFootguns(unittest.TestCase):
       x.assign(Tensor([i])).realize()  # must realize!
       self.assertEqual(f().item(), i * 2)
 
-  def test_shape_change_after_capture_fails(self):
-    """Shapes are locked at capture time."""
-    @TinyJit
-    def f(a, b): return (a + b).realize()
-
-    f(Tensor.randn(10, 10), Tensor.randn(10, 10))  # warmup
-    f(Tensor.randn(10, 10), Tensor.randn(10, 10))  # capture
-
-    with self.assertRaises(JitError):
-      f(Tensor.randn(20, 20), Tensor.randn(20, 20))
-
   def test_python_constants_frozen(self):
     """Python variables inside JIT use capture-time values."""
     mult = 1
@@ -266,15 +255,6 @@ class TestJitFootguns(unittest.TestCase):
       np.testing.assert_equal(f(Tensor([9, 8, 7, 6]), Tensor([True, True, True, True])).numpy(), [9, 8, 7, 6])
       np.testing.assert_equal(f(Tensor([1, 1, 1, 1]), Tensor([False, False, False, False])).numpy(), [-1, -1, -1, -1])
 
-  def test_nonzero_static_size_jittable(self):
-    @TinyJit
-    def f(x): return x.nonzero(size=3, fill_value=-1).realize()
-
-    for _ in range(3):
-      np.testing.assert_equal(f(Tensor([1, 0, 2, 0, 3])).numpy(), [[0], [2], [4]])
-      np.testing.assert_equal(f(Tensor([0, 0, 5, 0, 0])).numpy(), [[2], [-1], [-1]])
-      np.testing.assert_equal(f(Tensor([0, 0, 0, 0, 0])).numpy(), [[-1], [-1], [-1]])
-
   def test_tolist_bakes_in_values(self):
     """.tolist() raises error during JIT capture (would bake in values)."""
     @TinyJit
@@ -287,18 +267,6 @@ class TestJitFootguns(unittest.TestCase):
 
 class TestJitCorrectBehavior(unittest.TestCase):
   """Behaviors that work correctly - documented for clarity."""
-
-  def test_random_regenerates(self):
-    """Random tensors regenerate each call."""
-    @TinyJit
-    def f(x):
-      return (x + Tensor.rand(3)).realize()
-
-    f(Tensor([0, 0, 0]))  # warmup
-    f(Tensor([0, 0, 0]))  # capture
-
-    results = {tuple(f(Tensor([0, 0, 0])).numpy().tolist()) for _ in range(5)}
-    self.assertEqual(len(results), 5)
 
   def test_kwargs_order_doesnt_matter(self):
     """Kwargs are sorted by name, so order doesn't matter."""

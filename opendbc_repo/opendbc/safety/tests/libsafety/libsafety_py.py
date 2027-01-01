@@ -26,6 +26,8 @@ def _build_libsafety(release: bool = False, output_dir: str | Path | None = None
     ldflags = ['-fprofile-arcs', '-ftest-coverage']
   else:
     ldflags = ['-fsanitize=undefined', '-fno-sanitize-recover=undefined']
+    if os.environ.get("SAFETY_UBSAN_TRAP") == "1":
+      ldflags.append('-fsanitize-undefined-trap-on-error')
   cflags += ldflags
   if not release:
     cflags += ['-DALLOW_DEBUG']
@@ -64,7 +66,7 @@ safety_dir = Path(libsafety_dir).parents[1]
 ffi.cdef(cdef_from_file(safety_dir / "can.h"), packed=True)
 for path in (safety_dir / "declarations.h", safety_dir / "ignition.h", Path(libsafety_dir) / "safety.c"):
   ffi.cdef(cdef_from_file(path))
-ffi.cdef("extern RxStatus rx_status[MAX_RX_CHECKS];")
+ffi.cdef("extern SafetyCopy safety_a;")
 
 def _can_packet_alignment() -> int:
   source = (safety_dir / "can.h").read_text()
@@ -98,7 +100,9 @@ class CANPacket:
 ffi.cdef("void mutation_set_active_mutant(int id); int mutation_get_active_mutant(void);")
 
 class LibSafety:
-  pass
+  def safety_rx_hook(self, packet: CANPacket, /) -> bool: ...
+  def aol_get_request_mask(self, /) -> int: ...
+  def aol_get_permission_mask(self, /) -> int: ...
 libsafety: LibSafety
 libpath: str
 

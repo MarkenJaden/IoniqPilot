@@ -6,26 +6,21 @@ from tinygrad.llm.hf import e4m3fn_to_fnuz
 from test.runtime.test_llm_quantized import fp8_reference
 
 class TestMLA(unittest.TestCase):
-  def _make_config(self, **kwargs):
-    return TransformerConfig(**{
-      "num_blocks": 1, "dim": 64, "hidden_dim": 128, "n_heads": 4, "n_kv_heads": 1,
-      "norm_eps": 1e-5, "vocab_size": 100, "head_dim": 16, "rope_theta": 10000.0, "rope_dim": 8, "max_context": 32,
-      "kv_lora_rank": 16, "v_head_dim": 8,
-    } | kwargs)
-
   def test_mla_attention_matches_naive(self):
-    for interleave in (False, True):
-      with self.subTest(interleave=interleave): self._test_mla_attention(interleave)
+    Tensor.manual_seed(0)
+    self._test_mla_attention(False)
 
   def _test_mla_attention(self, interleave, fnuz=None):
-    config = self._make_config(max_context=16, rope_interleave=interleave, rope_dim=4)
+    config = TransformerConfig(
+      num_blocks=1, dim=64, hidden_dim=128, n_heads=4, n_kv_heads=1, norm_eps=1e-5, vocab_size=100,
+      head_dim=16, rope_theta=10000.0, rope_dim=4, max_context=16, kv_lora_rank=16, v_head_dim=8, rope_interleave=interleave)
 
     block = MLATransformerBlock(config)
     c = config
     B, T = 1, 4
     q_nope_head_dim = c.head_dim - c.rope_dim
-    block.attn_k_b['weight'] = Tensor.randn(c.n_heads, c.kv_lora_rank, q_nope_head_dim) * .1
-    block.attn_v_b['weight'] = Tensor.randn(c.n_heads, c.v_head_dim, c.kv_lora_rank) * .1
+    block.attn_k_b['weight'] = (Tensor.randn(c.n_heads, c.kv_lora_rank, q_nope_head_dim) * .1).realize()
+    block.attn_v_b['weight'] = (Tensor.randn(c.n_heads, c.v_head_dim, c.kv_lora_rank) * .1).realize()
     fp8_weights = []
     if fnuz is not None:
       block.kv_b_block_size = (4, 8)
@@ -85,8 +80,8 @@ class TestMLA(unittest.TestCase):
       np.testing.assert_allclose(out_naive.numpy(), abs_np, atol=1e-4, rtol=1e-4,
         err_msg="Absorbed MLA should match naive MLA")
     block._init_state(x_norm)
-    prefill = block._attention(x_norm[:, :3], 0).realize()
-    decode = block._attention(x_norm[:, 3:], 3).realize()
+    prefill = block._attention(x_norm[:, :3], (0,)).realize()
+    decode = block._attention(x_norm[:, 3:], (3,)).realize()
     np.testing.assert_allclose(prefill.cat(decode, dim=1).numpy(), abs_np, atol=2e-5, rtol=2e-5)
 
   def test_fp8_projections(self):

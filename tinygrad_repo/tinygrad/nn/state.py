@@ -3,7 +3,7 @@ from collections import OrderedDict
 from typing import Any, Callable, BinaryIO, Iterable, cast
 from tinygrad.tensor import Tensor
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import prod, argsort, DEBUG, Timing, GlobalCounters, tqdm, round_up, T, strides_for_shape
+from tinygrad.helpers import prod, DEBUG, Timing, GlobalCounters, tqdm, round_up, T, strides_for_shape
 
 class TensorIO(io.RawIOBase, BinaryIO):
   def __init__(self, t: Tensor):
@@ -61,7 +61,7 @@ def safe_load(fn:Tensor|str|pathlib.Path) -> dict[str, Tensor]:
   return { k: data[v['data_offsets'][0]:v['data_offsets'][1]].bitcast(safe_dtypes[v['dtype']]).reshape(v['shape'])
           for k, v in metadata.items() if k != "__metadata__" }
 
-def safe_save(tensors:dict[str, Tensor], fn:str, metadata:dict[str, Any]|None=None):
+def safe_save(tensors:dict[str, Tensor], fn:str, metadata:dict[str, Any]|None=None, align:int=1):
   """
   Saves a `state_dict` to disk in a .safetensor file with optional metadata.
 
@@ -75,13 +75,13 @@ def safe_save(tensors:dict[str, Tensor], fn:str, metadata:dict[str, Any]|None=No
   if metadata: headers['__metadata__'] = metadata
   for k,v in tensors.items():
     headers[k] = {'dtype': inverse_safe_dtypes[v.dtype], 'shape': list(v.shape), 'data_offsets':[offset, offset+v.nbytes()]}
-    offset += v.nbytes()
+    offset = round_up(offset+v.nbytes(), align)
   j = json.dumps(headers, separators=(',', ':'))
   j += "\x20"*(round_up(len(j),8)-len(j))
   pathlib.Path(fn).unlink(missing_ok=True)
   t = Tensor.empty(8+len(j)+offset, dtype=dtypes.uint8, device=f"disk:{fn}")
   t[0:8].bitcast(dtypes.int64).assign([len(j)])
-  t[8:8+len(j)].assign(list(j.encode('utf-8')))
+  t[8:8+len(j)].assign(Tensor(j.encode('utf-8'), device="CPU"))
   for k,v in safe_load(t).items(): v.assign(tensors[k])
 
 # state dict
@@ -219,26 +219,17 @@ def torch_load(t:Tensor) -> dict[str, Tensor]:
   storage_source: dict[str|int, Tensor] = {}
   lens: dict[str|int, int] = {}
 
-  def _rebuild_tensor(storage, storage_offset, size, stride):
-    return _rebuild_tensor_v2(storage, storage_offset, size, stride)
-
   def _rebuild_tensor_v2(storage, storage_offset, size, stride, requires_grad=None, backward_hooks=None, metadata=None):
     #print(storage, storage_offset, size, stride, requires_grad, backward_hooks, metadata)
     lens[storage[2]] = storage[4] * storage[1].itemsize
     if storage[2] not in storage_source: return None
-    byte_start, byte_end = storage_offset*storage[1].itemsize, (storage_offset + prod(size))*storage[1].itemsize
+    byte_start = storage_offset*storage[1].itemsize
+    byte_end = byte_start + (1 + sum((s-1)*st for s,st in zip(size, stride)) if prod(size) else 0)*storage[1].itemsize
     ret = storage_source[storage[2]][byte_start:byte_end].bitcast(storage[1])
 
-    # 7 lines to deal with permuted tensors. NOTE: this currently requires reading off the disk
-    shape_strides = [(s, st) for s,st in zip(size, stride) if s != 1]
-    permute_indexes = [len(shape_strides)-1-y for y in argsort([x[1] for x in shape_strides])]
-    if tuple(permute_indexes) != tuple(range(len(permute_indexes))):
-      intermediate_shape = tuple([shape_strides[x][0] for x in argsort(permute_indexes)])
-      assert tuple([shape_strides[i][1] for i in argsort(permute_indexes)]) == strides_for_shape(intermediate_shape), "nonpermutable strides"
-      if DEBUG >= 3: print(f"WARNING: this torch load is slow. to permute {intermediate_shape} with {permute_indexes}")
-      assert storage[1] != dtypes.bfloat16, "can't permute BF16"
-      # TODO: find a nice way to support all movement ops on disktensors
-      ret = ret.to(None).reshape(intermediate_shape).permute(permute_indexes)
+    if prod(size) and tuple(st for s,st in zip(size, stride) if s != 1) != strides_for_shape(tuple(s for s in size if s != 1)):
+      ret = ret.to(None)
+      for s,st in zip(size, stride): ret = ret.unfold(-1, ret.shape[-1]-(s-1)*st, max(st, 1)).expand(*ret.shape[:-1], s, -1)
 
     return ret.reshape(size)
 
@@ -248,7 +239,7 @@ def torch_load(t:Tensor) -> dict[str, Tensor]:
   deserialized_objects: dict[str, Any] = {}
   intercept = {"HalfStorage": dtypes.float16, "FloatStorage": dtypes.float32, "BFloat16Storage": dtypes.bfloat16,
                "IntStorage": dtypes.int32, "BoolStorage": dtypes.bool,
-               "LongStorage": dtypes.int64, "_rebuild_tensor": _rebuild_tensor, "_rebuild_tensor_v2": _rebuild_tensor_v2,
+               "LongStorage": dtypes.int64, "_rebuild_tensor": _rebuild_tensor_v2, "_rebuild_tensor_v2": _rebuild_tensor_v2,
                "FloatTensor": None, "Parameter": Parameter}
   whitelist = {"torch", "collections", "numpy", "_codecs"}  # NOTE: this is not for security, only speed
   class Dummy: pass

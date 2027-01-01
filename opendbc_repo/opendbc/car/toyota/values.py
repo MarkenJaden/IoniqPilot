@@ -69,7 +69,6 @@ class ToyotaFlags(IntFlag):
   HAS_BSM = 2  # blind spot monitoring
   LONG_FILTER = 8192
   ARS510_RADAR = 16384
-  ARS510_FUSED = 32768
   DISABLE_RADAR = 4
 
   # Static flags
@@ -232,6 +231,7 @@ class CAR(Platforms):
       ToyotaCarDocs("Toyota Corolla Hybrid 2020-22"),
       ToyotaCarDocs("Toyota Corolla Hybrid (South America only) 2020-23", min_enable_speed=7.5),
       ToyotaCarDocs("Toyota Corolla Cross Hybrid (Non-US only) 2020-22", min_enable_speed=7.5),
+      ToyotaCarDocs("Toyota Corolla Cross Hybrid (Taiwan only) 2026"),
       ToyotaCarDocs("Lexus UX Hybrid 2019-24"),
     ],
     CarSpecs(mass=3060. * CV.LB_TO_KG, wheelbase=2.67, steerRatio=13.9, tireStiffnessFactor=0.444),
@@ -367,7 +367,7 @@ class CAR(Platforms):
     flags=ToyotaFlags.UNSUPPORTED_DSU,
   )
   LEXUS_IS_TSS2 = ToyotaTSS2PlatformConfig(
-    [ToyotaCarDocs("Lexus IS 2022-24")],
+    [ToyotaCarDocs("Lexus IS 2022-25")],
     LEXUS_IS.specs,
   )
   LEXUS_NX = PlatformConfig(
@@ -626,7 +626,7 @@ STEER_THRESHOLD = 100
 
 # These cars have non-standard EPS torque scale factors. All others are 73
 EPS_SCALE = defaultdict(lambda: 73,
-                        {CAR.TOYOTA_PRIUS: 66, CAR.TOYOTA_COROLLA: 88, CAR.TOYOTA_MATRIX_RETROFIT: 88,
+                        {CAR.TOYOTA_PRIUS: 66, CAR.TOYOTA_PRIUS_RETROFIT: 54, CAR.TOYOTA_COROLLA: 88, CAR.TOYOTA_MATRIX_RETROFIT: 88,
                          CAR.LEXUS_IS: 77, CAR.LEXUS_RC: 77, CAR.LEXUS_CTH: 100, CAR.TOYOTA_PRIUS_V: 100})
 
 DBC = CAR.create_dbc_map()
@@ -640,7 +640,8 @@ TOYOTA_AUTO_HOLD_AEB_CARS = {CAR.TOYOTA_CAMRY_TSS2}
 
 def uses_toyota_auto_hold_aeb(CP) -> bool:
   return (CP.carFingerprint in TOYOTA_AUTO_HOLD_AEB_CARS or
-          (CP.carFingerprint == CAR.TOYOTA_RAV4_TSS2 and bool(CP.flags & ToyotaFlags.HYBRID)))
+          (CP.carFingerprint in (CAR.TOYOTA_COROLLA_TSS2, CAR.TOYOTA_RAV4_TSS2) and
+           bool(CP.flags & ToyotaFlags.HYBRID)))
 
 
 def stopping_decel_rate(CP):
@@ -652,4 +653,5 @@ def stopping_decel_rate(CP):
   from opendbc.car.toyota.dom_defaults import stopping_decel_rate as legacy_stopping_rate
   return legacy_stopping_rate(CP)
 
-ARS510_RADAR_CAR = {CAR.TOYOTA_RAV4_TSS2_2022, CAR.TOYOTA_RAV4_TSS2_2023}
+# radar-ACC cars (RAV4 2022-25, C-HR, Yaris) have a Continental ARS510 radar; its ACC target is the radar lead
+ARS510_RADAR_CAR = {car for car in CAR if car.config.flags & ToyotaFlags.RADAR_ACC}

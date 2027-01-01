@@ -1,14 +1,12 @@
-from typing import cast
 from dataclasses import replace
-from unittest import TestCase
 from openpilot.starpilot.galaxy.defaults_recovery import DefaultsRecovery
 from openpilot.starpilot.galaxy.settings import SettingsChanged
 from openpilot.starpilot.galaxy.tests import test_settings as fixtures
 
 
-class TestCanonicalRecovery(TestCase):
+class TestCanonicalRecovery(fixtures.SettingsGatewayFixture):
   def setUp(self):
-    fixtures.SettingsGatewayTest.setUp(cast(fixtures.SettingsGatewayTest, self))
+    super().setUp()
     from opendbc.car.car_helpers import interfaces
     from opendbc.car.toyota.values import CAR
     cp = interfaces[CAR.TOYOTA_COROLLA_TSS2].get_non_essential_params(CAR.TOYOTA_COROLLA_TSS2)
@@ -93,16 +91,21 @@ class TestCanonicalRecovery(TestCase):
   def test_other_canonical_inactive_children_reset_without_turning_their_masters_on(self):
     self.params.put_bool('LaneCentering', False, block=True)
     self.params.put_bool('LaneCenteringPauseOnSignal', False, block=True)
+    self.params.put_bool('LaneCenteringMinSpeedEnabled', True, block=True)
+    self.params.put('LaneCenteringMinSpeedMps', 25., block=True)
     self.params.put_bool('ForceStops', False, block=True)
     self.params.put('ForceStopDistanceOffset', 5, block=True)
     recovery = self.recovery()
     view = recovery.snapshot(self.session, self.generation)
-    selected = [row['id'] for row in view['rows'] if row['label'] in ('Pause on signal', 'Stop Distance Adjustment')]
-    self.assertEqual(len(selected), 2)
+    labels = ('Pause on signal', 'Use minimum speed', 'Minimum centering speed', 'Stop Distance Adjustment')
+    selected = [row['id'] for row in view['rows'] if row['label'] in labels]
+    self.assertEqual(len(selected), len(labels))
     self.assertTrue(all(row['resetAvailable'] for row in view['rows'] if row['id'] in selected))
     pending = recovery.preview(view['view'], selected, self.session, self.generation)
     self.assertTrue(recovery.confirm(pending['intent'], self.session, self.generation)['saved'])
     self.assertFalse(self.params.get_bool('LaneCentering'))
     self.assertTrue(self.params.get_bool('LaneCenteringPauseOnSignal'))
+    self.assertFalse(self.params.get_bool('LaneCenteringMinSpeedEnabled'))
+    self.assertEqual(self.params.get('LaneCenteringMinSpeedMps'), 22.352)
     self.assertFalse(self.params.get_bool('ForceStops'))
     self.assertEqual(self.params.get('ForceStopDistanceOffset'), 0)

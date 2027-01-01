@@ -60,16 +60,22 @@ void Panda::set_alternative_experience(uint16_t alternative_experience) {
   handle->control_write(0xdf, alternative_experience, 0);
 }
 
-std::string Panda::serial_read(int port_number) {
+std::string Panda::serial_read(double deadline_ms, bool comma_three) {
+  // External Red Panda debug transfers share endpoint zero with health and
+  // heartbeat requests. Avoid starting 1 ms debug reads on this USB link.
+  using Type = cereal::PandaState::PandaType;
+  if (comma_three && bus_offset >= PANDA_BUS_OFFSET && (hw_type == Type::RED_PANDA || hw_type == Type::RED_PANDA_V2)) {
+    return {};
+  }
+
   std::string ret;
   char buffer[USBPACKET_MAX_SIZE] = {};
 
   // Firmware exposes one debug ring; bound each drain so CAN work keeps its cadence.
-  (void)port_number;
   constexpr size_t max_debug_bytes = 1024;
   while (ret.size() < max_debug_bytes) {
     const uint16_t length = std::min<size_t>(USBPACKET_MAX_SIZE, max_debug_bytes - ret.size());
-    int bytes_read = handle->control_read(0xb6, 0, 0, (unsigned char *)buffer, length);
+    int bytes_read = handle->read_debug(reinterpret_cast<unsigned char *>(buffer), length, deadline_ms);
     if (bytes_read <= 0 || bytes_read > length) {
       break;
     }
@@ -142,6 +148,7 @@ std::optional<std::string> Panda::get_serial() {
 bool Panda::up_to_date() {
   const char *filename = nullptr;
   switch (hw_type) {
+    case cereal::PandaState::PandaType::BLACK_PANDA:
     case cereal::PandaState::PandaType::DOS:
       filename = "panda.bin.signed";
       break;
@@ -163,6 +170,9 @@ bool Panda::up_to_date() {
     const std::string key = "STARPILOT_PANDA_FIRMWARE_" + serial;
     const char *selected = getenv(key.c_str());
     if (!selected) return false;
+    if (hw_type == cereal::PandaState::PandaType::DOS && std::string(selected).rfind("panda_paired", 0) == 0) {
+      filename = "panda_paired.bin.signed";
+    }
     bool allowed = std::string(selected) == filename;
     // Match the wrapper's existing alternate-image hardware eligibility exactly.
     if (hw_type == cereal::PandaState::PandaType::DOS || hw_type == cereal::PandaState::PandaType::TRES ||
@@ -184,16 +194,19 @@ bool Panda::up_to_date() {
   return false;
 }
 
-void Panda::set_power_saving(bool power_saving) {
-  handle->control_write(0xe7, power_saving, 0);
+void Panda::update_power_saving(bool current, bool desired, bool standby_can1) {
+  // A reconnect can find the Cuatro already parked with the previous bus mask.
+  if (current != desired || (desired && !standby_configured && hw_type == cereal::PandaState::PandaType::CUATRO)) {
+    standby_configured = handle->control_write(0xe7, desired, standby_can1) >= 0;
+  }
 }
 
 void Panda::enable_deepsleep() {
   handle->control_write(0xfb, 0, 0);
 }
 
-void Panda::send_heartbeat(bool engaged) {
-  handle->control_write(0xf3, engaged, 0);
+void Panda::send_heartbeat(bool engaged, uint16_t shutdown_state) {
+  handle->control_write(0xf3, engaged, shutdown_state);
 }
 
 bool Panda::matches_preap_pedal(const std::array<uint16_t, 24> &words) {

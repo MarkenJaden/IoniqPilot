@@ -269,14 +269,16 @@ class Runtime:
         event.button != ('accel' if event.kind == 'confirmationAccept' else 'decel')):
       return None, None, None
     if engagement:
+      context = f'presentation:{shown.presentation_id}'
       if (event.command_id != 0 or not acc.number(event.selected_mps, positive=True) or
           not acc.number(float(sm['carState'].vCruise), positive=True) or
           abs(float(sm['carState'].vCruise) / 3.6 - event.selected_mps) > 0.1):
         return None, None, None
     elif pending is None or event.decision_id != pending.decision_id or pending.candidate != shown.candidate:
       return None, None, None
+    else:
+      context = f'pending:{pending.decision_id}'
     action_id = self.ledger.last_action_id + 1
-    context = f'presentation:{shown.presentation_id}' if engagement else f'pending:{pending.decision_id}'
     begun = arb.step(self.ledger, arb.BeginAction(self.session_id, action_id, arb.Origin.DRIVER_CRUISE, context), now_ns=now_ns)
     self.ledger = begun.state
     if begun.errors or begun.status != 'begun':
@@ -363,7 +365,12 @@ class Runtime:
             self._last_vision_eof_boot = eof_boot
             self._last_vision_episode = episode
         if self.vision_control_qualified or self.vision_display_qualified:
-          values[sel.Source.VISION] = self.vision_diagnostic
+          candidate = self.vision_diagnostic.candidate
+          # Camera speed is Float32. Do not reject a sign equal to the configured cutoff.
+          if self.settings.enabled and candidate is not None and candidate.speed_mps + 1e-5 < self.settings.vision_minimum_mps:
+            values[sel.Source.VISION] = acc.Observation(acc.ObservationKind.ABSENT)
+          else:
+            values[sel.Source.VISION] = self.vision_diagnostic
       else:
         self.vision_diagnostic = acc.Observation(acc.ObservationKind.STALE)
     elif self.vision_enabled and sm.logMonoTime.get('slcVisionObservation', 0):
@@ -396,18 +403,22 @@ class Runtime:
     considered = sel.select_limit(observations, policy).considered
     if self._offered not in considered:
       self._seen.clear()  # nothing offered yet, or its source was switched off: every current number is new
-    fresh = dict.fromkeys(sel.Source, acc.Observation(acc.ObservationKind.ABSENT))
+    fresh = None
     for source in considered:
       observation = observations[source]
+      candidate = observation.candidate
       if observation.kind is acc.ObservationKind.ABSENT:
         self._seen.pop(source, None)  # only the dashboard reports "no sign"; its next number is new
-      elif observation.kind is acc.ObservationKind.VALID and observation.candidate.speed_mps != self._seen.get(source):
-        self._seen[source] = observation.candidate.speed_mps
+      elif observation.kind is acc.ObservationKind.VALID and candidate is not None and candidate.speed_mps != self._seen.get(source):
+        self._seen[source] = candidate.speed_mps
+        if fresh is None:
+          fresh = dict.fromkeys(sel.Source, acc.Observation(acc.ObservationKind.ABSENT))
         fresh[source] = observation
     # Saved source order only breaks ties between numbers that arrive together.
-    newest = sel.select_limit(fresh, policy).selected_source
-    if newest is not None:
-      self._offered = newest
+    if fresh is not None:
+      newest = sel.select_limit(fresh, policy).selected_source
+      if newest is not None:
+        self._offered = newest
     if self._offered in considered:
       return replace(policy, mode=sel.SelectionMode.ORDERED, slots=(self._offered, None))
     return policy
@@ -445,9 +456,12 @@ class Runtime:
       long_enabled = long_enabled and bool(axis is not None and axis.nativeAcknowledged and axis.desiredLongitudinal)
     lateral = bool(car_control_fresh and sm['carControl'].latActive and selfdrive_fresh)
     authority = _authority(CP, sm, host_long, lateral, long_enabled=long_enabled)
+    stock_slc = False
     if authority.owner is acc.LongitudinalOwner.STOCK and CP.brand == 'hyundai':
       from opendbc.car.hyundai.software_cruise import selected as button_cruise_selected
-      if (button_cruise_selected(CP) and car_fresh and controls_fresh and selfdrive_fresh and
+      from opendbc.car.hyundai.canfd_stock_aol import stock_slc_selected
+      stock_slc = stock_slc_selected(CP)
+      if ((button_cruise_selected(CP) or stock_slc) and car_fresh and controls_fresh and selfdrive_fresh and
           car_control_fresh and selfdrive.active and sm['carControl'].enabled and car_state.canValid and
           car_state.cruiseState.available and str(car_state.gearShifter) == 'drive' and
           not (car_state.standstill or car_state.brakePressed or car_state.gasPressed or car_state.accFaulted)):
@@ -493,7 +507,7 @@ class Runtime:
       identity = self.state.acceptance.next_presentation_id
       self.state = replace(self.state, acceptance=replace(self.state.acceptance,
         presentation=acc.Presentation(identity, shown.candidate), next_presentation_id=identity+1))
-    if not maps_selected:
+    if not maps_selected and encounter is not None:
       self.advance = Advance()
       self.map_source.reset()
       self.current_presentation = None
@@ -515,7 +529,7 @@ class Runtime:
         lower_seconds=self.settings.advance_lower_seconds,
         speed_mps=float(car_state.vEgo) if ego_valid else None,
         standstill=bool(car_state.standstill) or str(car_state.gearShifter) == 'reverse',
-        can_offer=self.settings.enabled and authority.can_control and not host.force_decel,
+        can_offer=self.settings.enabled and authority.can_control and not host.force_decel and not stock_slc,
         confirmation_active=authority.can_control, now_ns=now_ns, pending=self.state.acceptance.pending, live=current,
         current_unresolved=current_unresolved,
         advance_mode=self.settings.preferences.advance_mode,
@@ -604,6 +618,10 @@ class Runtime:
     result = comp.step(self.state, frame)
     self.state = result.state
     self.advance.observe(result)
+    # A preview can supply a different limit for adoption than the one on the current road.
+    current_selection = result.selection
+    if current_selection is None or frame.adoption_observations is not None:
+      current_selection = sel.select_limit(frame.observations, frame.selection_policy)
     if not result.errors and result.acceptance is not None:
       accepted = self.state.acceptance.accepted
       encounter = self.advance.encounter
@@ -611,11 +629,11 @@ class Runtime:
       if result.acceptance.history_write is not None and not provisional:
         self.history_limit = accepted
       elif accepted is not None and accepted != self.history_limit and result.selection is not None:
-        current = sel.select_limit(frame.observations, frame.selection_policy).observation.candidate
+        current = current_selection.observation.candidate
         if current is not None and current == result.selection.observation.candidate and current.speed_mps == accepted.candidate.speed_mps:
           self.history_limit = accepted
     if self.state.acceptance.presentation is None and self.advance.encounter is not None:
-      current = sel.select_limit(frame.observations, frame.selection_policy).observation.candidate
+      current = current_selection.observation.candidate
       if current is not None and (self.current_presentation is None or self.current_presentation.candidate != current):
         identity = self.state.acceptance.next_presentation_id
         self.current_presentation = acc.Presentation(identity, current)
@@ -629,7 +647,7 @@ class Runtime:
       self.ledger = completed.state
     command = self._command(result, frame, sm, now_ns, old_pending, action, adopt) if self.set_speed_rule else None
     result = replace(result, state=self.state)
-    message = self._message(now_ns, result, sm, frame)
+    message = self._message(now_ns, result, sm, frame, current_selection)
     if action_result is not None and action_result.status == 'resolved':
       self._ui_receipt = (request.sequence_id, str(message.slcState.actionStatus)) if request is not None else None
       state = message.slcState
@@ -680,7 +698,9 @@ class Runtime:
         (self.command_interrupted or self.command_status in ('issued', 'applied') or
          abs(selected_kph / 3.6 - self.command_expected_mps) > 0.1)):
       return None
-    source = result.selection.selected_source
+    source = result.selection.selected_source if result.selection is not None else None
+    if source is None:
+      return None
     evidence = sm['slcDashboardObservation']
     expiry = now_ns + int(2e9 / SERVICE_LIST['slcState'].frequency)
     if source is sel.Source.VISION:
@@ -722,12 +742,11 @@ class Runtime:
     record.targetMps = target
     return command
 
-  def _message(self, now_ns: int, result: comp.Result, sm, frame: comp.Frame):
+  def _message(self, now_ns: int, result: comp.Result, sm, frame: comp.Frame, current_selection: sel.Selection):
     message = messaging.new_message("slcState")
     message.logMonoTime = now_ns
     message.valid = not result.errors
     state = message.slcState
-    current_selection = sel.select_limit(frame.observations, frame.selection_policy)
     state.sessionId = self.session_id
     # Display metadata is copied from the same qualified inputs used by selection.
     enabled_sources = (set(self.settings.selection.slots) if self.settings.selection.mode == sel.SelectionMode.ORDERED

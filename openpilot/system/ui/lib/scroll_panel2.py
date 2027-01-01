@@ -62,7 +62,8 @@ class GuiScrollPanel2:
   def enabled(self) -> bool:
     return self._enabled() if callable(self._enabled) else self._enabled
 
-  def update(self, bounds: rl.Rectangle, content_size: float, snap_target: float | None = None) -> float:
+  def update(self, bounds: rl.Rectangle, content_size: float, snap_target: float | None = None,
+             snap_points: list[float] | None = None) -> float:
     if DEBUG:
       print('Old state:', self._state)
 
@@ -74,6 +75,9 @@ class GuiScrollPanel2:
         self._handle_mouse_event(mouse_event, bounds, bounds_size, content_size)
         self._previous_mouse_event = mouse_event
 
+    if snap_points:
+      offset = self.get_offset()
+      snap_target = min(snap_points, key=lambda point: abs(point - offset))
     self._update_state(bounds_size, content_size, snap_target)
 
     if DEBUG:

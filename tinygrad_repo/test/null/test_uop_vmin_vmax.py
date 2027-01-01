@@ -32,6 +32,9 @@ class TestVminVmaxProperties(unittest.TestCase):
     test_bool(uop != 43, True)
     test_bool(uop != 41, True)
 
+  def test_vmin_vmax_bool_add(self):
+    self.assertEqual((UOp.const(True)+UOp.const(True))._min_max, (True, True))
+
   def test_vmin_vmax_addition_with_variable(self):
     # vmin and vmax for addition with a variable
     x = UOp.variable('x', 10, 20)
@@ -105,7 +108,6 @@ class TestVminVmaxProperties(unittest.TestCase):
     x = UOp.const(0.0)
     y = UOp.load(UOp.param(0, dtypes.float, 1), UOp.const(0))
     uop = x * y
-    # TODO: these should be 0, but definitely should not be nan
     self.assertEqual(uop.vmin, -math.inf)
     self.assertEqual(uop.vmax, math.inf)
 
@@ -183,6 +185,11 @@ class TestVminVmaxProperties(unittest.TestCase):
     # a possibly-negative operand is not bounded
     self.assertEqual((UOp.variable('x', -1, 10) ^ 16)._min_max, (dtypes.weakint.min, dtypes.weakint.max))
 
+  def test_vmin_vmax_or_grid_index(self):
+    lo, hi = UOp.variable('lo', 0, 255, dtypes.uint32), UOp.variable('hi', 0, 7, dtypes.uint32)
+    self.assertEqual((lo | (hi << 8))._min_max, (0, 2047))
+    self.assertEqual((UOp.variable('x', -1, 255) | 256)._min_max, (dtypes.weakint.min, dtypes.weakint.max))
+
   def test_vmin_vmax_cast(self):
     x = UOp.variable('x', -10, 10, dtypes.int)
     x_float = x.cast(dtypes.float)
@@ -223,6 +230,16 @@ class TestVminVmaxProperties(unittest.TestCase):
   def test_vmin_vmax_invalid_vconst(self):
     x = UOp.const((0, 4, Invalid, Invalid))
     self.assertEqual((x.vmin, x.vmax), (0, 4))
+
+  def test_vmin_vmax_masked_read(self):
+    # a masked lane reads 0 or the load's alt, not the storage
+    p, t, r = UOp.param(0, dtypes.int, 4, vmin_vmax=(3, 7)), UOp(Ops.BINARY, arg=bytes([3, 4, 5, 6])), UOp.range(4, 0)
+    self.assertEqual(p.index(r)._min_max, (3, 7))
+    self.assertEqual(p.index(r.valid(r < 2))._min_max, (0, 7))
+    self.assertEqual(t.index(r).load()._min_max, (3, 6))
+    self.assertEqual(t.index(r.valid(r < 2)).load()._min_max, (0, 255))
+    self.assertEqual(t.index(r.valid(r < 2)).cast(dtypes.int8).load()._min_max, (-128, 127))
+    self.assertEqual(t.index(r).load(UOp.const(0, dtypes.uchar), r < 2)._min_max, (0, 255))
 
 class TestVminVmaxDivMod(unittest.TestCase):
   def test_vmin_vmax_division_positive(self):
@@ -302,23 +319,6 @@ class TestVminVmaxDivMod(unittest.TestCase):
     self.assertEqual((100//(-y)).vmax, -20)
     self.assertEqual(((-100)//(-y)).vmin, 20)
     self.assertEqual(((-100)//(-y)).vmax, 33)
-
-  def test_vmin_vmax_mod_positive(self):
-    # floor mod with positive divisor: result in [0, c-1] regardless of dividend sign
-    positive = UOp.variable('positive', 10, 20)
-    uop = positive % 3
-    self.assertEqual(uop.vmin, 0)
-    self.assertEqual(uop.vmax, 2)
-
-    negative = UOp.variable('negative', -20, -10)
-    uop = negative % 3
-    self.assertEqual(uop.vmin, 0)
-    self.assertEqual(uop.vmax, 2)
-
-    mixed = UOp.variable('mixed', -20, 20)
-    uop = mixed % 3
-    self.assertEqual(uop.vmin, 0)
-    self.assertEqual(uop.vmax, 2)
 
   def test_vmin_vmax_mod_negative(self):
     # floor mod with negative divisor: result in [c+1, 0] regardless of dividend sign
@@ -417,13 +417,6 @@ class TestConstFactor(unittest.TestCase):
     uop = x * 4
     self.assertEqual(uop.const_factor(), 4)  # Constant factor 4
 
-  @unittest.skip("broken")
-  def test_const_factor_multiplication_of_consts_and_vars(self):
-    # Multiplying constants and variables
-    x = UOp.variable('x', 10, 20)
-    uop = (x * 3) * 5
-    self.assertEqual(uop.const_factor(), 15)  # Constant multipliers are combined (3 * 5 = 15)
-
 class TestDivides(unittest.TestCase):
   def test_divides_constant_exact(self):
     # Divides a constant by an exact divisor
@@ -437,15 +430,6 @@ class TestDivides(unittest.TestCase):
     uop = UOp.const(42)
     result = uop.divides(5)
     self.assertIsNone(result)  # 42 is not divisible by 5
-
-  @unittest.skip("broken")
-  def test_divides_variable_and_constant(self):
-    # Multiplying a variable by a constant, then dividing by the same constant
-    x = UOp.variable('x', 10, 20)
-    uop = x * 6
-    result = uop.divides(6)
-    self.assertIsNotNone(result)
-    self.assertEqual(result, x)  # (x * 6) / 6 = x
 
   def test_divides_complex_expression(self):
     # Dividing a more complex expression

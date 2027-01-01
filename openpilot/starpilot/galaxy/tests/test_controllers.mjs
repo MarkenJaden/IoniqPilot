@@ -14,13 +14,16 @@ assert.equal(validControllersStatus({ ...status(), slots: status().slots.slice(1
 assert.equal(validControllersStatus({ ...status(), options: [{ key: "x\n", label: "Bad", section: "Display" }] }), false)
 assert.equal(validControllersStatus({ ...status(), lastPress: { deviceId: "hardware-1", code: 65551,
   slot: null, executed: false, message: "Test press detected" } }), true)
-assert.match(BluetoothPage.template, /<ControllersPage :mode="mode" :unauthorized="unauthorized"/)
+assert.doesNotMatch(BluetoothPage.template, /<ControllersPage/)
+assert.doesNotMatch(BluetoothPage.template, /<BluetoothTabs/)
+assert.match(ControllersPage.template, /href="#\/bluetooth"/)
 assert.match(ControllersPage.template, /Test buttons \(20s\)/)
 assert.match(ControllersPage.template, /Press a button for/)
 assert.match(ControllersPage.template, /class="gx-switch"/)
 assert.match(ControllersPage.template, /class="gx-switch__track"/)
 assert.match(ControllersPage.template, /slot\.key \? 'Available when its control is ready' : 'Not assigned'/)
 assert.match(ControllersPage.template, /gx-controllers__selector/)
+assert.match(ControllersPage.template, /Target speed/)
 
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve() }
 function fixture() {
@@ -52,8 +55,24 @@ assert.equal(normal.requests[2].options.method, "POST")
 assert.deepEqual(JSON.parse(normal.requests[2].options.body), { operation: "save", revision: "a".repeat(64), enabled: true,
   slots: ["brightness", null, null, null, null, null, null, null, null, null] })
 await normal.reply(2); await saved
-assert.deepEqual(normal.updates.at(-1).draft, { revision: status().revision, enabled: false, slots: Array(10).fill(null) })
+assert.deepEqual(normal.updates.at(-1).draft, { revision: status().revision, enabled: false, slots: Array(10).fill(null), speeds: Array(10).fill(null) })
 assert.equal(normal.updates.at(-1).busy, false)
+
+const speedStatus = status()
+speedStatus.slots[3].key = "__starpilot_controller_action__:set_speed"
+speedStatus.slots[3].value = 45
+assert.equal(validControllersStatus(speedStatus), true)
+const speed = fixture()
+speed.feed.start(); await speed.reply(0, speedStatus)
+speed.feed.refresh(true); await speed.reply(1, speedStatus)
+const edit = { state: { status: speedStatus, draft: speed.updates.at(-1).draft }, canEdit: true, dirty: true, feed: speed.feed,
+  save: ControllersPage.methods.save, speedRange: [5, 90] }
+assert.equal(edit.state.draft.speeds[0], 45)
+const changedSpeed = ControllersPage.methods.speed.call(edit, 0, { target: { value: "55", valueAsNumber: 55 } })
+assert.deepEqual(JSON.parse(speed.requests[2].options.body).speedValues, { 0: 55 })
+speedStatus.slots[3].value = 55
+await speed.reply(2, speedStatus); await changedSpeed
+assert.equal(speed.updates.at(-1).draft.speeds[0], 55)
 
 const racing = fixture()
 racing.feed.start(); await racing.reply(0)
@@ -107,7 +126,9 @@ component.feed.action = async () => { calls++; return status() }
 ControllersPage.methods.learn.call(page, 4)
 ControllersPage.methods.remove.call(page, { deviceId: "hardware-1", code: 1 })
 assert.equal(calls, 0)
-assert.match(ControllersPage.template, /Save these changes before learning or removing buttons/)
+assert.doesNotMatch(ControllersPage.template, /Save these changes/)
+assert.deepEqual(ControllersPage.methods.slotBindings.call({ state: { status: { bindings: [{ slot: 4, code: 1 }, { slot: 5, code: 2 }] } } }, 4), [{ slot: 4, code: 1 }])
+assert.match(ControllersPage.template, /state\.status\.learning\?\.slot === slot\.index/)
 
 let finishReload
 component.feed.refresh = (replaceDraft) => {
@@ -118,7 +139,7 @@ const reloading = ControllersPage.methods.reload.call(page)
 assert.equal(component.state.draft.slots[0], "brightness") // The template still has a draft while reloading.
 const afterReload = { ...status(), revision: "c".repeat(64) }
 component.feed.publish({ status: afterReload, busy: false, error: "",
-    draft: { revision: afterReload.revision, enabled: afterReload.enabled, slots: afterReload.slots.slice(3).map(slot => slot.key) } })
+    draft: { revision: afterReload.revision, enabled: afterReload.enabled, slots: Array(10).fill(null), speeds: Array(10).fill(null) } })
   assert.equal(page.changed, false, "confirmed status and draft publish together")
 finishReload(afterReload)
 await reloading
@@ -130,7 +151,7 @@ const afterSave = { ...status(), revision: "d".repeat(64), enabled: true }
 component.feed.action = async (payload) => {
   assert.equal(payload.operation, "save")
   component.feed.publish({ status: afterSave, busy: false, error: "",
-    draft: { revision: afterSave.revision, enabled: afterSave.enabled, slots: afterSave.slots.slice(3).map(slot => slot.key) } })
+    draft: { revision: afterSave.revision, enabled: afterSave.enabled, slots: Array(10).fill(null), speeds: Array(10).fill(null) } })
   assert.equal(page.changed, false, "confirmed status and draft publish together")
   return afterSave
 }

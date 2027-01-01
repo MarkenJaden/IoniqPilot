@@ -43,6 +43,7 @@ class ManualCoordinates:
   values: tuple[tuple[str, float], ...]
   compatibility: str = ''
   automatic: tuple[str, ...] | None = None
+  accepted_at_ns: tuple[tuple[str, int], ...] = ()
 
   @property
   def route_format(self):
@@ -71,6 +72,13 @@ class ManualCoordinates:
     if self.automatic is not None and (type(self.automatic) is not tuple or
         self.automatic != tuple(name for name in ROUTE_NAMES if name in self.automatic)):
       raise ValueError('Accepted findings need unique ordered route coordinates')
+    if (type(self.accepted_at_ns) is not tuple
+        or any(type(row) is not tuple or len(row) != 2 or row[0] not in (self.automatic or ())
+               or type(row[1]) is not int or not 0 < row[1] < 2**63 for row in self.accepted_at_ns)):
+      raise ValueError('Invalid accepted finding recording cutoff')
+    timestamps = dict(self.accepted_at_ns)
+    if self.accepted_at_ns != tuple((name, timestamps[name]) for name in ROUTE_NAMES if name in timestamps):
+      raise ValueError('Accepted finding cutoffs must be unique and ordered')
     if (type(self.context) is not tuple or len(self.context) != 3
         or any(type(v) is not str for v in self.context)
         or any(len(self.context[i]) != 64 or self.context[i].strip('0123456789abcdef') for i in (0, 2))
@@ -104,11 +112,12 @@ class ManualCoordinates:
   def document(self):
     self.validate()
     return dict(context=list(self.context), values=dict(self.values), **({'compatibility': self.compatibility} if self.compatibility else {}),
-                **({'automatic': list(self.automatic)} if self.automatic is not None else {}))
+                **({'automatic': list(self.automatic)} if self.automatic is not None else {}),
+                **({'accepted_at_ns': dict(self.accepted_at_ns)} if self.accepted_at_ns else {}))
 
   @classmethod
   def from_document(cls, value):
-    if (type(value) is not dict or not {'context', 'values'} <= set(value) <= {'context', 'values', 'compatibility', 'automatic'}
+    if (type(value) is not dict or not {'context', 'values'} <= set(value) <= {'context', 'values', 'compatibility', 'automatic', 'accepted_at_ns'}
         or type(value['context']) is not list
         or type(value['values']) is not dict):
       raise ValueError('Invalid manual coordinate document')
@@ -119,7 +128,12 @@ class ManualCoordinates:
     if set(value['values']) != set(names):
       raise ValueError('Complete manual coordinates required')
     automatic = tuple(value['automatic']) if 'automatic' in value else None
-    return cls(tuple(value['context']), tuple((n, value['values'][n]) for n in names), value.get('compatibility', ''), automatic).validate()
+    timestamps = value.get('accepted_at_ns', {})
+    if type(timestamps) is not dict or not set(timestamps) <= set(automatic or ()):
+      raise ValueError('Invalid accepted finding recording cutoff')
+    cutoffs = tuple((name, timestamps[name]) for name in ROUTE_NAMES if name in timestamps)
+    return cls(tuple(value['context']), tuple((n, value['values'][n]) for n in names),
+               value.get('compatibility', ''), automatic, cutoffs).validate()
 
 
 class ManualEffects:
@@ -143,11 +157,11 @@ class ManualEffects:
   def compatible(self, cp, ci, controller, params=None):
     if not self.profile.compatibility:
       return True
-    from openpilot.starpilot.flm.runtime_adapter_registry import compatibility_for, digest
+    from openpilot.starpilot.flm.runtime_adapter_registry import digest
     try:
       if params is None:
         return False
-      value = dict(compatibility_for(cp, ci, controller), settings_sha256=baseline_settings(cp, params))
+      value = saved_compatibility(cp, ci, controller, params, self.profile.compatibility)
       return self.profile.compatibility == digest(value)
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
       return False
@@ -182,7 +196,7 @@ def load(cp, controller, params=None):
   try:
     profile = parse_document(raw).get(str(cp.carFingerprint))
     manual = None if profile is None else profile.manual_coordinates
-    if manual is None or not any(v for _, v in manual.values):
+    if profile is None or manual is None or not any(v for _, v in manual.values):
       return None, 'not_configured'
     tune = cp.lateralTuning.torque
     if (profile.basis != (float(tune.latAccelFactor), float(tune.latAccelOffset), float(tune.friction))
@@ -207,6 +221,19 @@ def selected_manual(cp, params):
   if profile is None or profile.manual_coordinates is None:
     return None
   owner, status = load(cp, read_selection(params, cp).mode, params)
+  if status == 'context_changed':
+    raise ValueError('Saved changes belong to a different steering setup. Open Your tune to switch back or reset your changes.')
   if status not in ('configured', 'not_configured'):
     raise ValueError('Manual coordinate settings require review: ' + status)
   return None if owner is None else owner.profile
+
+
+def saved_compatibility(cp, ci, controller, params, expected):
+  from openpilot.starpilot.flm.runtime_adapter_registry import compatibility_for, digest
+  settings = baseline_settings(cp, params)
+  value = dict(compatibility_for(cp, ci, controller), settings_sha256=settings)
+  if expected and cp.brand == 'gm' and digest(value) != expected:
+    alternate = dict(compatibility_for(cp, ci, controller, optimized_gm=True), settings_sha256=settings)
+    if digest(alternate) == expected:
+      return alternate
+  return value

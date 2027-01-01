@@ -1,5 +1,7 @@
 import platform
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from openpilot.starpilot.ui.raylib import rl
 
@@ -10,8 +12,8 @@ from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.egl import init_egl, create_egl_image, destroy_egl_image, bind_egl_image_to_texture, EGLImage
 from openpilot.system.ui.widgets import Widget
-from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.starpilot.ui.camera_color import ROAD_COLOR_SHADER, road_color_strength
+from openpilot.selfdrive.ui.ui_state import device, ui_state
+from openpilot.starpilot.ui.camera_color import ROAD_COLOR_SHADER, camera_color_curve, road_color_strength
 
 CONNECTION_RETRY_INTERVAL = 0.2  # seconds between connection attempts
 ROAD_STREAMS = (VisionStreamType.VISION_STREAM_NARROW_ROAD, VisionStreamType.VISION_STREAM_WIDE_ROAD)
@@ -82,7 +84,38 @@ TEXTURE_FRAGMENT_SHADER = VERSION + """
   """
 
 
+FAST_NV12: bool = False
+MIN_ZOOM: float = 0.0
+VIDEO_SINK: Callable[..., bool] | None = None
+_nv12_worker: ThreadPoolExecutor | None = None
+
+
+def draw_nv12_software(data, uv_offset: int, stride: int, width: int, height: int, dst: rl.Rectangle, flip_x: bool,
+                       curve, saturation: int, new_frame: bool) -> None:
+  """Convert new StarPort frames in parallel when enabled."""
+  global _nv12_worker
+  if not FAST_NV12 or not new_frame or height < 8:
+    rl.cpu.nv12(data, uv_offset, stride, width, height, dst, flip_x, curve, saturation, new_frame)
+    return
+  half = height // 4 * 2
+  if _nv12_worker is None:
+    _nv12_worker = ThreadPoolExecutor(1, thread_name_prefix="nv12")
+
+  def rows(first: int, last: int) -> None:
+    start = first * stride
+    part = rl.Rectangle(dst.x, dst.y + dst.height * first / height, dst.width, dst.height * (last - first) / height)
+    rl.cpu.nv12(data[start:], uv_offset + first // 2 * stride - start, stride, width, last - first, part, flip_x, curve,
+                saturation, True)
+
+  top = _nv12_worker.submit(rows, 0, half)
+  try:
+    rows(half, height)
+  finally:
+    top.result()
+
+
 class CameraView(Widget):
+  VERTEX_SHADER = VERTEX_SHADER
   FRAGMENT_SHADER = FRAME_FRAGMENT_SHADER
   TEXTURE_FRAGMENT_SHADER = TEXTURE_FRAGMENT_SHADER
 
@@ -100,11 +133,14 @@ class CameraView(Widget):
 
     self._texture_needs_update = True
     self.last_connection_attempt: float = 0.0
-    self._use_egl = COMMA_HARDWARE and init_egl()
-    fragment = self.FRAGMENT_SHADER if self._use_egl else self.TEXTURE_FRAGMENT_SHADER
-    self.shader = rl.load_shader_from_memory(VERTEX_SHADER, fragment)
-    self._texture1_loc = -1 if self._use_egl else rl.get_shader_location(self.shader, "texture1")
-    self._init_color_uniforms(stream_type)
+    self._software_renderer = bool(getattr(getattr(rl, "cpu", None), "software", False))
+    self._use_egl = not self._software_renderer and COMMA_HARDWARE and init_egl()
+    self.shader = None
+    if not self._software_renderer:
+      fragment = self.FRAGMENT_SHADER if self._use_egl else self.TEXTURE_FRAGMENT_SHADER
+      self.shader = rl.load_shader_from_memory(VERTEX_SHADER, fragment)
+      self._texture1_loc = -1 if self._use_egl else rl.get_shader_location(self.shader, "texture1")
+      self._init_color_uniforms(stream_type)
 
     self.frame: VisionBuf | None = None
     self.texture_y: rl.Texture | None = None
@@ -131,6 +167,7 @@ class CameraView(Widget):
     self.client = self._clients[stream_type]
 
   def _init_color_uniforms(self, stream_type: VisionStreamType):
+    assert self.shader is not None
     self._color_strength_loc = rl.get_shader_location(self.shader, "color_strength")
     self._color_strength_val = np.zeros(1, dtype=np.float32)
     self._road_camera_loc = rl.get_shader_location(self.shader, "road_camera")
@@ -168,6 +205,8 @@ class CameraView(Widget):
     return self._stream_type
 
   def close(self) -> None:
+    if self._offroad_transition in ui_state._offroad_transition_callbacks:
+      ui_state._offroad_transition_callbacks.remove(self._offroad_transition)
     self._clear_textures()
 
     # Clean up EGL texture
@@ -213,12 +252,15 @@ class CameraView(Widget):
 
     if not self._ensure_connection():
       return False
+    client = self.client
+    if client is None:
+      return False
 
-    buffer = self.client.recv(timeout_ms=0)
+    buffer = client.recv(timeout_ms=0)
     if buffer:
       self._texture_needs_update = True
       self.frame = buffer
-    elif not self.client.is_connected():
+    elif not client.is_connected():
       self.frame = None
 
     return self.frame is not None
@@ -247,11 +289,37 @@ class CameraView(Widget):
 
     dst_rect = rl.Rectangle(x_offset, y_offset, scale_x, scale_y)
 
-    # Render with appropriate method
-    if self._use_egl:
+    self._render_frame(src_rect, dst_rect)
+
+  def _render_frame(self, src_rect: rl.Rectangle, dst_rect: rl.Rectangle) -> None:
+    if self._software_renderer:
+      frame = self.frame
+      if frame is None:
+        return
+      stride, height = frame.stride, frame.height
+      if not 0 < frame.width <= stride or height <= 0 or stride % 2 or height % 2:
+        return
+      data = frame.data
+      if frame.uv_offset < stride * height or len(data) < frame.uv_offset + stride * (height // 2):
+        return
+      curve, saturation = self._frame_color()
+      if VIDEO_SINK is not None and self._stream_type in ROAD_STREAMS and \
+          VIDEO_SINK(frame, src_rect, dst_rect, curve, round(saturation * 256), True):
+        self._texture_needs_update = False
+        return
+      rl.cpu.target_raylib()
+      draw_nv12_software(data, frame.uv_offset, stride, frame.width, height, dst_rect,
+                         src_rect.width < 0, curve, round(saturation * 256), self._texture_needs_update)
+      self._texture_needs_update = False
+    elif self._use_egl:
       self._render_egl(src_rect, dst_rect)
     else:
       self._render_textures(src_rect, dst_rect)
+
+  def _frame_color(self) -> tuple[np.ndarray, float]:
+    if self._stream_type in ROAD_STREAMS:
+      return camera_color_curve(road_color_strength(ui_state, retain_saturation=device.retain_camera_saturation))
+    return camera_color_curve(None)
 
   def _draw_placeholder(self, rect: rl.Rectangle):
     if self._placeholder_color:
@@ -281,6 +349,7 @@ class CameraView(Widget):
     bind_egl_image_to_texture(self.egl_texture.id, egl_image)
 
     # Render with shader
+    assert self.shader is not None
     rl.begin_shader_mode(self.shader)
     self._update_texture_color_filtering()
     rl.draw_texture_pro(self.egl_texture, src_rect, dst_rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
@@ -307,6 +376,7 @@ class CameraView(Widget):
       self._texture_needs_update = False
 
     # Render with shader
+    assert self.shader is not None
     rl.begin_shader_mode(self.shader)
     self._update_texture_color_filtering()
     rl.set_shader_value_texture(self.shader, self._texture1_loc, self.texture_uv)
@@ -314,13 +384,18 @@ class CameraView(Widget):
     rl.end_shader_mode()
 
   def _update_texture_color_filtering(self):
-    self._color_strength_val[0] = road_color_strength(ui_state)
+    assert self.shader is not None
+    retain_saturation = self._stream_type in ROAD_STREAMS and device.retain_camera_saturation
+    self._color_strength_val[0] = road_color_strength(ui_state, retain_saturation=retain_saturation)
     self._road_camera_val[0] = int(self._stream_type in ROAD_STREAMS)
     rl.set_shader_value(self.shader, self._color_strength_loc, self._color_strength_val, rl.ShaderUniformDataType.SHADER_UNIFORM_FLOAT)
     rl.set_shader_value(self.shader, self._road_camera_loc, self._road_camera_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
 
   def _ensure_connection(self) -> bool:
-    if not self.client.is_connected():
+    client = self.client
+    if client is None:
+      return False
+    if not client.is_connected():
       self.frame = None
       self.available_streams.clear()
 
@@ -330,12 +405,12 @@ class CameraView(Widget):
         return False
       self.last_connection_attempt = current_time
 
-      if not self.client.connect(False) or not self.client.num_buffers:
+      if not client.connect(False) or not client.num_buffers:
         return False
 
-      cloudlog.debug(f"Connected to {self._name} stream: {self._stream_type}, buffers: {self.client.num_buffers}")
+      cloudlog.debug(f"Connected to {self._name} stream: {self._stream_type}, buffers: {client.num_buffers}")
       self._initialize_textures()
-      self.available_streams = {VisionStreamType(s) for s in self.client.available_streams(self._name, block=False)}
+      self.available_streams = {VisionStreamType(s) for s in client.available_streams(self._name, block=False)}
 
     return True
 
@@ -376,8 +451,9 @@ class CameraView(Widget):
 
   def _initialize_textures(self):
     self._clear_textures()
-    if not self._use_egl:
-      width, stride, height = self.client.width, self.client.stride, self.client.height
+    client = self.client
+    if not self._software_renderer and not self._use_egl and client is not None:
+      width, stride, height = client.width, client.stride, client.height
       if width is None or stride is None or height is None or not 0 < width <= stride or height <= 0 or stride % 2 or height % 2:
         return
       self.texture_y = rl.load_texture_from_image(rl.Image(None, stride, height, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE))

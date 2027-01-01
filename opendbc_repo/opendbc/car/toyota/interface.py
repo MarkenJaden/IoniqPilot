@@ -172,11 +172,11 @@ class CarInterface(CarInterfaceBase):
     radar_filter = radar_filter_supported(candidate, fingerprint)
     if radar_filter:
       ret.flags |= int(ToyotaFlags.RADAR_CAN_FILTER)
-      if fingerprint.get(0, {}).get(0x2FF) == 4 and ret.steerControlType == SteerControlType.torque:
+      if fingerprint.get(0, {}).get(0x2FF) == 4:
         ret.flags |= int(ToyotaFlags.FILTER_BUTTONS)
       ret.safetyConfigs[0].safetyParam |= int(ToyotaSafetyFlags.LONG_FILTER)
 
-    # since we don't yet parse radar on TSS2 radar-based ACC cars, gate longitudinal behind alpha toggle
+    # TSS2 radar-based ACC cars require disabling the radar (or a CAN filter) for openpilot longitudinal
     if ret.flags & ToyotaFlags.RADAR_ACC or radar_filter:
       ret.alphaLongitudinalAvailable = True
 
@@ -220,7 +220,7 @@ class CarInterface(CarInterfaceBase):
 
     if smart_dsu:
       ret.flags |= int(ToyotaFlags.HYBRID | ToyotaFlags.LONG_FILTER)
-      ret.safetyConfigs[0].safetyParam = 0x8049  # EPS73 status uses the existing EPS8 smartDSU receiver.
+      ret.safetyConfigs[0].safetyParam = 0x8036  # Prius 8965B47070 EPS scale 54 on the EPS8 smartDSU receiver.
       ret.openpilotLongitudinalControl = True
     from opendbc.car.toyota import legacy_advert_filter
     legacy_advert = legacy_advert_filter.hardware_supported(candidate, fingerprint, car_fw)

@@ -1,5 +1,4 @@
 """Factory Toyota CAN evidence reaches existing auxiliary action owners."""
-import json
 from types import SimpleNamespace as NS
 
 import pytest
@@ -14,11 +13,6 @@ from openpilot.common.params import Params
 from openpilot.starpilot.aol.intent import AolSettings
 from openpilot.starpilot.aol.vehicle import policy_for
 from openpilot.starpilot.car.toyota.aol import ToyotaCardIntent
-from openpilot.starpilot.conditional_mode.card_input import conditional_manual_candidate
-from openpilot.starpilot.conditional_mode.manual import ButtonTracker
-from openpilot.starpilot.conditional_mode.policy import ModeChoice
-from openpilot.starpilot.conditional_mode.preferences import SavedPreferences, encode_preferences
-from openpilot.starpilot.conditional_mode.runtime_settings import ConditionalSettingsOwner
 from openpilot.starpilot.controllers.coast import CoastRuntime
 from openpilot.starpilot.controllers.tests import test_native_wheel_callbacks as native_callbacks
 from openpilot.starpilot.controllers.tests.test_wheel_actions import Publisher, services, state, candidate, DRIVE, NOW
@@ -43,9 +37,9 @@ class ToyotaButtons:
     self.packer = CANPacker(DBC[cp.carFingerprint][Bus.pt])
     self.tick = 0
 
-  def sample(self, lda=0):
+  def sample(self, lda=0, toggle=0, unavailable=0):
     self.tick += 1
-    frame = self.packer.make_can_msg('LKAS_HUD', 2, {'LDA_ON_MESSAGE': lda})
+    frame = self.packer.make_can_msg('LKAS_HUD', 2, {'LDA_ON_MESSAGE': lda, 'SET_ME_X02': toggle, 'LDA_UNAVAILABLE': unavailable})
     self.parsers[Bus.cam].update([(self.tick * 10_000_000, [frame])])
     result = self.state.update(self.parsers)
     # Isolated edge bench: transport health is a synthetic premise here.
@@ -81,7 +75,8 @@ def test_factory_settings_allow_auxiliary_lkas_hide_unreported_cancel_and_keep_c
   wheel = feature(params, cp)
   rows = {row.key: row for row in wheel.rows()}
   row = rows['wheel:' + KEY]
-  assert {'Off', 'Bookmark', 'Traffic mode', 'Cycle personality', 'Experimental override'} <= set(row.choices)
+  assert {'Off', 'Bookmark', 'Traffic mode', 'Cycle personality'} <= set(row.choices)
+  assert 'Experimental override' not in row.choices
   assert not {'Pause steering', 'Pause longitudinal', 'Toggle AOL'} & set(row.choices)
   assert not any('Cancel' in key for key in rows)
   main = rows['wheel:MainCruiseButtonControl']
@@ -93,7 +88,33 @@ def test_factory_settings_allow_auxiliary_lkas_hide_unreported_cancel_and_keep_c
   assert not wheel.apply(FeatureSettingsRequest('wheel:CancelButtonControl', None, 'Bookmark', capability=row.capability))
 
 
-@pytest.mark.parametrize('code', (1, 5, 6, 8))
+def lkas_presses(state):
+  events = [event.pressed for event in state.buttonEvents if event.type == TYPE.lkas]
+  assert events in ([], [True, False])
+  return len(events) // 2
+
+
+@pytest.mark.parametrize('start', (0, 0x10))
+def test_each_lkas_toggle_is_one_press_without_the_lda_message(start):
+  parser, other = ToyotaButtons(factory()), start ^ 0x10
+  assert not lkas_presses(parser.state.update(parser.parsers))  # nothing received yet
+  # The camera keeps the bit across drives, so its first value is not a press.
+  assert [lkas_presses(parser.sample(toggle=t, unavailable=1)) for t in (start, start, other, other, start, other)] == [0, 0, 1, 0, 1, 1]
+
+
+def test_lda_message_after_a_toggle_is_not_a_second_press():
+  parser = ToyotaButtons(factory())
+  parser.sample()  # the parser starts reading LKAS_HUD after the first update
+  assert [lkas_presses(parser.sample(lda, toggle)) for lda, toggle in
+          ((0, 0), (0, 0x10), (1, 0x10), (1, 0), (2, 0), (0, 0))] == [0, 1, 0, 1, 0, 0]
+
+
+def test_lda_message_still_works_when_the_bit_never_toggles():
+  parser = ToyotaButtons(factory())
+  assert [lkas_presses(parser.sample(lda)) for lda in (0, 1, 1, 2, 0)] == [0, 1, 0, 1, 0]
+
+
+@pytest.mark.parametrize('code', (1, 6, 8))
 def test_factory_can_parser_to_publisher_to_consumer(tmp_path, code):
   params, cp = Params(str(tmp_path)), factory()
   event = emit(params, cp, code)
@@ -103,7 +124,7 @@ def test_factory_can_parser_to_publisher_to_consumer(tmp_path, code):
   assert consumer.accept(event, params, cp, services(cp), now_ns=NOW) is None
 
 
-@pytest.mark.parametrize('code', (3, 4, 9))
+@pytest.mark.parametrize('code', (3, 4, 5, 9))
 def test_axis_assignments_cannot_take_native_lkas_or_ccmain_ownership(tmp_path, code):
   params, cp = Params(str(tmp_path)), factory()
   params.put(KEY, code, block=True)
@@ -141,19 +162,19 @@ def test_non_toyota_cancel_contract_preserved(tmp_path):
   assert source.observe(params, cp, state(False, button=TYPE.cancel), now_ns=NOW, drive_id=DRIVE) == (('CancelButtonControl', 8),)
 
 
-@pytest.mark.parametrize('code', (5, 8))
-def test_factory_lkas_reaches_actual_native_action_callback(native_session, monkeypatch, code):
+def test_factory_lkas_reaches_actual_native_action_callback(native_session, monkeypatch):
+  code = 8
   runtime, session, ui, _, _ = native_session
   ui.CP = factory()
   ui.has_longitudinal_control = ui.CP.openpilotLongitudinalControl
   calls = []
   session._native_favorite_actions = lambda: session.native_favorite_actions(
-    lambda: calls.append('bookmark') or True, lambda _: True, lambda: calls.append('experimental') or True)
+    lambda: calls.append('bookmark') or True, lambda _: True)
   queue = [emit(ui.params, ui.CP, code)]
   monkeypatch.setattr(runtime.messaging, 'recv_one_or_none', lambda _: queue.pop(0) if queue else None)
   session._poll_wheel(NOW)
   session._poll_wheel(NOW)
-  assert calls == ['bookmark' if code == 8 else 'experimental']
+  assert calls == ['bookmark']
 
 
 def test_factory_lkas_traffic_reaches_existing_controller_owner(native_session):
@@ -167,22 +188,6 @@ def test_factory_lkas_traffic_reaches_existing_controller_owner(native_session):
   assert runtime.traffic_toggles == 1
 
 
-def test_factory_lkas_cem_assignment_uses_existing_card_arbitration(tmp_path):
-  params, cp = Params(str(tmp_path)), factory()
-  params.put(KEY, 5, block=True)
-  params.put('ConditionalModeConfig', json.loads(encode_preferences(SavedPreferences(mode=ModeChoice.CEM))), block=True)
-  settings, tracker, parser = ConditionalSettingsOwner(params), ButtonTracker(), ToyotaButtons(cp)
-  sm = services(cp)
-  conditional_manual_candidate(parser.sample(), tracker, params, settings, cp, sm, now_ns=NOW - 10_000_000)
-  physical = parser.sample(1)
-  receipt = conditional_manual_candidate(physical, tracker, params, settings, cp, sm, now_ns=NOW)
-  assert receipt is not None and receipt[3] == ModeChoice.CEM
-  source = WheelPublisher(params)
-  source.observe(params, cp, state(), now_ns=NOW - 10_000_000, drive_id=DRIVE)
-  assert not any(action for _, action in source.observe(params, cp, physical, now_ns=NOW,
-                                                       drive_id=DRIVE, blocked_keys={KEY}))
-
-
 def test_factory_lkas_personality_reaches_native_saved_personality_callback(native_session, monkeypatch):
   runtime, session, ui, _, _ = native_session
   ui.CP = factory()
@@ -191,7 +196,7 @@ def test_factory_lkas_personality_reaches_native_saved_personality_callback(nati
   def save(value):
     ui.params.put('LongitudinalPersonality', value, block=True)
     return True
-  session._native_favorite_actions = lambda: session.native_favorite_actions(lambda: True, save, lambda: True)
+  session._native_favorite_actions = lambda: session.native_favorite_actions(lambda: True, save)
   queue = [emit(ui.params, ui.CP, 1)]
   monkeypatch.setattr(runtime.messaging, 'recv_one_or_none', lambda _: queue.pop(0) if queue else None)
   session._poll_wheel(NOW)
@@ -323,7 +328,7 @@ def test_aol_unsupported_toyota_bookmark_reaches_real_native_callback(native_ses
   assert policy_for(ui.CP).intent_supported == (vehicle == CAR.TOYOTA_RAV4_TSS2_2023)
   calls = []
   session._native_favorite_actions = lambda: session.native_favorite_actions(
-    lambda: calls.append('bookmark') or True, lambda _: True, lambda: True)
+    lambda: calls.append('bookmark') or True, lambda _: True)
   queue = [emit(ui.params, ui.CP, 8)]
   monkeypatch.setattr(runtime.messaging, 'recv_one_or_none', lambda _: queue.pop(0) if queue else None)
   session._poll_wheel(NOW)

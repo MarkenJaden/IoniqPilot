@@ -36,9 +36,9 @@ static void gm_aol_reset(void) {
 }
 
 static uint8_t gm_aol_request_mask(void) {
-  return (gm_aol_enabled && heartbeat_engaged && !relay_malfunction && !safety_rx_checks_invalid &&
-          (safety_get_ts_elapsed(microsecond_timer_get(), aol_host_request_ts) <= AOL_HOST_REQUEST_TIMEOUT_US)) ?
-         aol_host_axis_mask : 0U;
+  return (gm_aol_enabled && safety.heartbeat_engaged && !safety.relay_malfunction && !safety.safety_rx_checks_invalid &&
+          (safety_get_ts_elapsed(microsecond_timer_get(), safety.aol_host_request_ts) <= AOL_HOST_REQUEST_TIMEOUT_US)) ?
+         safety.aol_host_axis_mask : 0U;
 }
 
 static uint8_t gm_aol_permission_mask(void) {
@@ -52,7 +52,7 @@ static uint8_t gm_aol_permission_mask(void) {
     if (main_current && gear_current) {
       permission = request & 0x1U;
     }
-    if (!gm_aol_stock_only && controls_allowed && (!gm_cancel_remap_enabled || main_current) && ((request & 0x2U) != 0U)) {
+    if (!gm_aol_stock_only && safety.controls_allowed && (!gm_cancel_remap_enabled || main_current) && ((request & 0x2U) != 0U)) {
       permission |= 0x2U;
     }
   }
@@ -87,8 +87,8 @@ static void gm_aol_observe(const CANPacket_t *msg) {
 // The caller supplies exact profile acceptance after its normal mode initialization.
 static void gm_aol_initialize(bool profile_supported) {
   gm_aol_reset();
-  gm_aol_enabled = profile_supported && (((unsigned int)alternative_experience == GM_ALT_EXP_ALWAYS_ON_LATERAL) ||
-    (gm_cancel_remap_enabled && ((unsigned int)alternative_experience == (GM_ALT_EXP_ALWAYS_ON_LATERAL | GM_ALT_EXP_REMAP_CANCEL_TO_DISTANCE))));
+  gm_aol_enabled = profile_supported && (((unsigned int)safety.alternative_experience == GM_ALT_EXP_ALWAYS_ON_LATERAL) ||
+    (gm_cancel_remap_enabled && ((unsigned int)safety.alternative_experience == (GM_ALT_EXP_ALWAYS_ON_LATERAL | GM_ALT_EXP_REMAP_CANCEL_TO_DISTANCE))));
   if (gm_aol_enabled) {
     static const AolSafetyPolicy gm_aol_policy = {
       .reset = gm_aol_reset,
@@ -101,9 +101,25 @@ static void gm_aol_initialize(bool profile_supported) {
   }
 }
 
+static uint16_t gm_volt_ascm_brake_base_word(uint16_t word) {
+  uint16_t base_word = word;
+  switch (word) {
+    case 0xEA00U: base_word = 0x4E07U; break;
+    case 0xEA01U: base_word = 0xE403U; break;
+    case 0xEA02U: base_word = 0x4E87U; break;
+    case 0xEA03U: base_word = 0xE423U; break;
+    case 0xEA04U: base_word = 0xD105U; break;
+    case 0xEA05U: base_word = 0xE443U; break;
+    case 0xEA06U: base_word = 0xD115U; break;
+    case 0xEA07U: base_word = 0xE463U; break;
+    default: break;
+  }
+  return base_word;
+}
+
 static bool gm_aol_profile_word(uint16_t word) {
   bool supported = false;
-  switch (word) {
+  switch (gm_volt_ascm_brake_base_word(word)) {
     case 0xD100U: case 0xD101U: case 0xD110U: case 0xD111U:
     case 0U: case 0x80U:
     case 0x201U: case 0x601U: case 0xA01U: case 0xE01U:
@@ -120,13 +136,13 @@ static bool gm_aol_profile_word(uint16_t word) {
     case 0xE310U: case 0xE311U: case 0xE312U: case 0xE313U:
     case 0xE210U: case 0xE211U: case 0xE212U: case 0xE213U:
     case 0xE110U: case 0xE111U: case 0xE112U: case 0xE113U:
-    case 0xC171U: case 0xC172U: case 5U:
+    case 0xC164U: case 0xC171U: case 0xC172U: case 5U:
     case 0xBDU: case 0x9DU: case 0x19DU: case 0x1CDU:
     case 0xE710U: case 0xE711U: case 0xE712U: case 0xE713U:
     case 0xE800U: case 0xE801U: case 0xE802U: case 0xE803U: case 0xE804U: case 0xE805U:
     case 0xE700U: case 0xE701U: case 0xE702U: case 0xE703U:
     case 0x205U: case 0x605U: case 0xA05U: case 0xE05U:
-    case 16U: case 0xC160U: case 0xC161U: case 0xC162U: case 0xC180U: case 0xC181U:
+    case 16U: case 0xC160U: case 0xC161U: case 0xC162U: case 0xC165U: case 0xC180U: case 0xC181U:
     case 0xC182U: case 0xC183U: case 0xC184U: case 0xC185U: case 0xC186U: case 0xC187U:
     case 0xE900U:
     case 0x1001U: case 0x1401U: case 0x3001U: case 0x3401U:

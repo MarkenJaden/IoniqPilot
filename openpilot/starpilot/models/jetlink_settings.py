@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from openpilot.starpilot.models.jetlink_adapter import UNSUPPORTED
+from openpilot.starpilot.models.jetlink_status import shown_progress
 
-MODES = ("off", "usb", "ios")
+# jetlink's, by the param's value. Wi-Fi to an iPhone's hotspot is for testing: set over SSH, shown but never offered
+MODES = ("off", "usb", "ios", "wifi")
+OFFERED = MODES[:3]
 
 # jetlink's Status.phase in Galaxy's words, where they differ
 PHASES = {"waiting": "waiting for disengagement", "reconnecting": "fallback / reconnecting"}
@@ -62,13 +65,14 @@ class JetlinkSettings:
     # the big model drives modeld's frames now, by modeld's runtime record
     active = usable and not chestnut and status.active
     state = "off" if mode == "off" else "unavailable" if reason else PHASES.get(status.phase, status.phase)
-    progress = status.progress if status is not None and isinstance(status.progress, dict) else {}
+    progress = shown_progress(status)
     return {"mode": mode, "supported": supported, "chestnut": chestnut, "enabled": bool(usable and status.enabled),
             "present": bool(status and status.present), "prepared": bool(usable and status.ready),
             "active": active, "runtimeState": (status.running if status is not None else None) or "unavailable",
             "activeArtifactSha256": status.running_sha256 if active else None,
             "activeCheckpoint": status.running_checkpoint if active else None,
             "state": state, "reason": reason, "progress": str(progress.get("msg", "")),
+            "progressDetail": {k: progress[k] for k in ("code", "frac", "msg", "args") if k in progress} or None,
             "model": status.model if status is not None else None,
             "transport": status.transport if status is not None else "USB",
             "chargePhone": params.get_bool("JetlinkChargePhone")}
@@ -80,14 +84,22 @@ class JetlinkSettings:
     value = self.params().get("JetlinkModel")
     return value if isinstance(value, dict) and isinstance(value.get("sha256"), str) and SHA.fullmatch(value["sha256"]) else None
 
-  def choose(self, sha256, name=""):
+  def built_sha256(self):
+    """The ONNX of the engine the Jetson built last, or None."""
+    try:
+      spec = self.params().get("JetlinkSpec")
+    except (OSError, RuntimeError, ValueError, ImportError):
+      return None
+    return spec.get("sha256") if isinstance(spec, dict) and isinstance(spec.get("sha256"), str) else None
+
+  def choose(self, sha256, name="", ref=None):
     """Choose Jetlink's big model by its ONNX's hash, or None to leave it to the Jetlink app. Only on a user's
     choice: jetlink dates the choice by this write, and the newer of it and the app's drives."""
     params = self.params()
     if sha256 is None:
       params.remove("JetlinkModel")
     else:
-      params.put("JetlinkModel", {"sha256": sha256, "displayName": name}, block=True)
+      params.put("JetlinkModel", {"sha256": sha256, "displayName": name, **({"ref": ref} if ref else {})}, block=True)
 
   @staticmethod
   def _wired_session_running():
@@ -102,7 +114,7 @@ class JetlinkSettings:
   def configure(self, payload):
     if not payload or set(payload) - {"mode", "chargePhone"}:
       raise ValueError("Invalid Jetlink settings")
-    if "mode" in payload and payload["mode"] not in MODES:
+    if "mode" in payload and payload["mode"] not in OFFERED:
       raise ValueError("Choose Off, USB, or iPhone")
     if "chargePhone" in payload and type(payload["chargePhone"]) is not bool:
       raise ValueError("Invalid phone charging setting")

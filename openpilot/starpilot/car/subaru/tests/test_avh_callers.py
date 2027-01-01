@@ -136,7 +136,8 @@ def test_actual_startup_factory_card_controls_native(enabled, combined, aol, sub
         real_new = messaging.new_message
 
         def stamped(service=None, size=None, *, _real_new=real_new, _now=now, **kwargs):
-          return _real_new(service, size, **({'logMonoTime': _now} | kwargs))
+          kwargs.setdefault('logMonoTime', _now)
+          return _real_new(service, size, **kwargs)
 
         def capture(service, msg, _published=published):
           wire = msg if isinstance(msg, bytes) else msg.to_bytes()
@@ -199,7 +200,7 @@ def test_actual_startup_factory_card_controls_native(enabled, combined, aol, sub
           expected = ci.CC.angle_was_active if steering_name == 'ES_LKAS_ANGLE' else card.sm['carControl'].latActive
           if sibling or candidate == CAR.SUBARU_LEGACY_2025:
             assert bool(dash['LKAS_ACTIVE']), (candidate, tick, expected, dash)
-            dash_green = ci.CC.aol_dash_green_last if candidate == CAR.SUBARU_LEGACY_2025 else expected
+            dash_green = ci.CC.aol_dash_green_last
             if not cs.cruiseState.available or cs.steerFaultTemporary or cs.steerFaultPermanent:
               assert not ci.CC.aol_dash_green_last, (candidate, tick, dash)
             if expected:

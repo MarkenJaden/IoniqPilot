@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_MAIN_COMMS_H
+#define BOARD_MAIN_COMMS_H
 #include "opendbc/safety/modes/tesla_preap_pedal_transport.h"
 
 static bool panda_ignition_line(void) {
@@ -11,9 +12,9 @@ static bool panda_ignition_line(void) {
 
 
 #ifdef STM32H7
-extern int _app_start[0x38000];
+extern int app_start[0x38000];
 #else
-extern int _app_start[0xc000]; // Only first 3 sectors of size 0x4000 are used
+extern int app_start[0xc000]; // Only first 3 sectors of size 0x4000 are used
 #endif
 
 // Prototypes
@@ -34,10 +35,10 @@ static int get_health_pkt(void *dat) {
   health->flags_pkt = 0U;
   health->flags_pkt |= panda_ignition_line() ? HEALTH_FLAG_IGNITION_LINE : 0U;
   health->flags_pkt |= ignition_can ? HEALTH_FLAG_IGNITION_CAN : 0U;
-  health->flags_pkt |= controls_allowed ? HEALTH_FLAG_CONTROLS_ALLOWED : 0U;
+  health->flags_pkt |= safety.controls_allowed ? HEALTH_FLAG_CONTROLS_ALLOWED : 0U;
   health->flags_pkt |= power_save_enabled ? HEALTH_FLAG_POWER_SAVE_ENABLED : 0U;
   health->flags_pkt |= heartbeat_lost ? HEALTH_FLAG_HEARTBEAT_LOST : 0U;
-  health->flags_pkt |= safety_rx_checks_invalid ? HEALTH_FLAG_SAFETY_RX_CHECKS_INVALID : 0U;
+  health->flags_pkt |= safety.safety_rx_checks_invalid ? HEALTH_FLAG_SAFETY_RX_CHECKS_INVALID : 0U;
   health->flags_pkt |= bootkick_reset_triggered ? HEALTH_FLAG_SOM_RESET_TRIGGERED : 0U;
   health->flags_pkt |= heartbeat_disabled ? HEALTH_FLAG_HEARTBEAT_DISABLED : 0U;
   health->flags_pkt |= reset_flags;
@@ -47,9 +48,9 @@ static int get_health_pkt(void *dat) {
   health->tx_buffer_overflow_pkt = tx_buffer_overflow;
   health->rx_buffer_overflow_pkt = rx_buffer_overflow;
   health->car_harness_status_pkt = harness.status;
-  health->safety_mode_pkt = (uint8_t)(current_safety_mode);
-  health->safety_param_pkt = current_safety_param;
-  health->alternative_experience_pkt = alternative_experience;
+  health->safety_mode_pkt = (uint8_t)(safety.current_safety_mode);
+  health->safety_param_pkt = safety.current_safety_param;
+  health->alternative_experience_pkt = safety.alternative_experience;
 
   health->spi_error_count_pkt = spi_error_count;
 
@@ -97,8 +98,19 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
   switch (req->request) {
     // Fork-local frozen Dom Pre-AP calibration. Configuration is never CAN TX.
     case 0xb7:
+#ifdef PAIRED_SAFETY
+      {
+        safety_access_open();
+        bool allowed = !is_car_safety_mode(safety.current_safety_mode) && !safety.controls_allowed && !safety.heartbeat_engaged;
+        bool secondary = dual_secondary.configure(req->param1, req->param2, allowed);
+        bool primary = tesla_preap_pedal_config_word(req->param1, req->param2, allowed);
+        (void)consistent(primary == secondary);
+        safety_access_close();
+      }
+#else
       (void)tesla_preap_pedal_config_word(req->param1, req->param2,
-        !is_car_safety_mode(current_safety_mode) && !controls_allowed && !heartbeat_engaged);
+        !is_car_safety_mode(safety.current_safety_mode) && !safety.controls_allowed && !safety.heartbeat_engaged);
+#endif
       break;
     case 0xb8:
       resp_len = tesla_preap_pedal_config_read(resp);
@@ -107,20 +119,29 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     // Older firmware returns no matching packet, so the host fails closed.
     case 0xd5:
       {
-        #ifdef STM32H7
-        mpu_safety_open();
+        #if defined(STM32H7) || defined(PAIRED_SAFETY)
+        safety_access_open();
         #endif
         aol_safety_health_t status = {
           .magic = AOL_SAFETY_PROTOCOL_MAGIC,
           .version = AOL_SAFETY_PROTOCOL_VERSION,
+#ifdef PAIRED_SAFETY
+          .request_mask = paired_requests(),
+          .permission_mask = paired_permissions(),
+#else
           .request_mask = aol_get_request_mask(),
           .permission_mask = aol_get_permission_mask(),
-          .safety_mode = (uint8_t)current_safety_mode,
-          .safety_param = current_safety_param,
-          .capability_flags = (aol_policy != NULL) ? (0x1U | (aol_optional_release_capable ? 0x2U : 0U)) : 0U,
+#endif
+          .safety_mode = (uint8_t)safety.current_safety_mode,
+          .safety_param = safety.current_safety_param,
+          .capability_flags = (aol_policy != NULL) ? (0x1U | (safety.aol_optional_release_capable ? 0x2U : 0U)) : 0U,
         };
-        #ifdef STM32H7
-        mpu_safety_close();
+        if ((status.safety_mode == SAFETY_TESLA) && (status.request_mask == 3U) && (status.permission_mask == 0U) &&
+            tesla_coop_takeover && safety.steering_disengage && !safety.controls_allowed) {
+          status.capability_flags |= 0x4U;
+        }
+        #if defined(STM32H7) || defined(PAIRED_SAFETY)
+        safety_access_close();
         #endif
         for (unsigned int i = 0U; i < sizeof(status); i++) {
           resp[i] = ((uint8_t *)&status)[i];
@@ -130,7 +151,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       break;
     // **** 0xa8: get microsecond timer
     case 0xa8:
-      time = microsecond_timer_get();
+      time = board_microsecond_timer_get();
       resp[0] = (time & 0x000000FFU);
       resp[1] = ((time & 0x0000FF00U) >> 8U);
       resp[2] = ((time & 0x00FF0000U) >> 16U);
@@ -254,8 +275,8 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     case 0xd3:
       {
         resp_len = 64;
-        char * code = (char*)_app_start;
-        int code_len = _app_start[0];
+        char * code = (char*)app_start;
+        int code_len = app_start[0];
         (void)memcpy(resp, &code[code_len], resp_len);
       }
       break;
@@ -263,16 +284,16 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     case 0xd4:
       {
         resp_len = 64;
-        char * code = (char*)_app_start;
-        int code_len = _app_start[0];
+        char * code = (char*)app_start;
+        int code_len = app_start[0];
         (void)memcpy(resp, &code[code_len + 64], resp_len);
       }
       break;
     // **** 0xd6: get version
     case 0xd6:
-      COMPILE_TIME_ASSERT(sizeof(gitversion) <= USBPACKET_MAX_SIZE);
-      (void)memcpy(resp, gitversion, sizeof(gitversion));
-      resp_len = sizeof(gitversion) - 1U;
+      COMPILE_TIME_ASSERT(sizeof(GITVERSION) <= USBPACKET_MAX_SIZE);
+      (void)memcpy(resp, GITVERSION, sizeof(GITVERSION));
+      resp_len = sizeof(GITVERSION) - 1U;
       break;
     // **** 0xd8: reset ST
     case 0xd8:
@@ -304,22 +325,34 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     // **** 0xdf: set alternative experience
     case 0xdf:
       // you can only set this if you are in a non car safety mode
-      if (!is_car_safety_mode(current_safety_mode)) {
-        alternative_experience = req->param1;
+      if (!is_car_safety_mode(safety.current_safety_mode)) {
+#ifdef PAIRED_SAFETY
+        safety_access_open();
+        dual_secondary.experience(req->param1);
+        set_experience(req->param1);
+        safety_access_close();
+#else
+        safety.alternative_experience = req->param1;
+#endif
       }
       break;
     // **** 0xe5: set CAN loopback (for testing)
+    #ifdef ALLOW_DEBUG
     case 0xe5:
       can_loopback = req->param1 > 0U;
       can_init_all();
       break;
+    #endif
     // **** 0xe6: set custom clock source period and pulse length
     case 0xe6:
       clock_source_set_timer_params(req->param1, req->param2);
       break;
     // **** 0xe7: set power save state
     case 0xe7:
-      set_power_save_state(req->param1 != 0U);
+      #if defined(STM32H7) && !defined(PANDA_HKG_REMOTE_START)
+      standby_can1 = (hw_type == HW_TYPE_CUATRO) && (req->param2 == 1U);
+      #endif
+      set_power_save_state((req->param1 != 0U) && !is_car_safety_mode(safety.current_safety_mode));
       break;
     // **** 0xe8: set can-fd auto swithing mode
     case 0xe8:
@@ -345,11 +378,11 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     #ifdef STM32H7
     // **** 0xee: write controls_allowed outside safety, for testing
     case 0xee:
-      controls_allowed = !controls_allowed;
+      safety.controls_allowed = !safety.controls_allowed;
       break;
     // **** 0xf0: run the stack into its MPU guard, for testing
     case 0xf0:
-      __set_MSP((uint32_t)&_stack_guard + 32U);
+      __set_MSP((uint32_t)&stack_guard + 32U);
       stack_guard_hit();
       break;
     // **** 0xed: inject self-test failure, for testing
@@ -376,6 +409,13 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       } else if (req->param1 == 6U) {
         // the interrupt timer handler runs without its flag
         NVIC_SetPendingIRQ(INTERRUPT_TIMER_IRQ);
+      } else if (req->param1 == 7U) {
+        // re-enable the tick disabled by 0
+        nvic_enable(TICK_TIMER_IRQ);
+      } else if ((req->param1 == 8U) && (req->param2 < NUM_INTERRUPTS)) {
+        // one more call than the limit allows
+        interrupts[req->param2].call_counter = interrupts[req->param2].max_call_rate;
+        NVIC_SetPendingIRQ((IRQn_Type)req->param2);
       } else {
       }
       break;
@@ -423,9 +463,28 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       {
         heartbeat_counter = 0U;
         heartbeat_tick_counter = 0U;
+        if (braked_steering && (req->param2 != 4U)) {
+          idle_ticks = 0U;
+        }
+        idle_lateral = (req->param1 == 1U) && (req->param2 == 2U);
+        axes_withdrawn = (req->param2 == 3U) || ((req->param1 == 1U) && (req->param2 == 0U));
+        braked_steering = (req->param1 == 1U) && (req->param2 == 4U);
+        if (!idle_lateral && !braked_steering) {
+          idle_ticks = 0U;
+        }
+        parked_heartbeat = (req->param1 == 0U) && (req->param2 == 1U);
+        if (!parked_heartbeat) {
+          park_ticks = 0U;
+        }
         heartbeat_lost = false;
         heartbeat_disabled = false;
-        heartbeat_engaged = (req->param1 == 1U);
+#ifdef PAIRED_SAFETY
+        safety_access_open();
+        paired_heartbeat(req->param1 == 1U);
+        safety_access_close();
+#else
+        safety.heartbeat_engaged = (req->param1 == 1U);
+#endif
         break;
       }
     // **** 0xf6: set siren enabled
@@ -434,19 +493,23 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       break;
     // **** 0xf8: disable heartbeat checks
     case 0xf8:
-      if (!is_car_safety_mode(current_safety_mode)) {
+      if (!is_car_safety_mode(safety.current_safety_mode)) {
         heartbeat_disabled = true;
       }
       break;
     // A separate short-lived axis request leaves the legacy heartbeat protocol
     // unchanged for every car without the exact Honda AOL safety parameter.
     case 0xf5:
-      #ifdef STM32H7
-      mpu_safety_open();
+      #if defined(STM32H7) || defined(PAIRED_SAFETY)
+      safety_access_open();
       #endif
+#ifdef PAIRED_SAFETY
+      paired_request((uint8_t)req->param1);
+#else
       aol_set_host_request((uint8_t)req->param1);
-      #ifdef STM32H7
-      mpu_safety_close();
+#endif
+      #if defined(STM32H7) || defined(PAIRED_SAFETY)
+      safety_access_close();
       #endif
       break;
     // **** 0xf9: set CAN FD data bitrate
@@ -476,3 +539,5 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
   }
   return resp_len;
 }
+
+#endif  // BOARD_MAIN_COMMS_H

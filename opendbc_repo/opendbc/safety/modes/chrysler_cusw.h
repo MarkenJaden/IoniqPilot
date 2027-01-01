@@ -1,7 +1,12 @@
 #include "opendbc/safety/modes/chrysler_common.h"
 
+// The Cherokee EPS faults on an abrupt torque cut. Only allow the controller's
+// exact 100 Hz unwind from a recent, accepted command. Never hold or reverse.
+static int chrysler_cusw_torque_last = 0;
+
 static safety_config chrysler_cusw_init(uint16_t param) {
   SAFETY_UNUSED(param);
+  chrysler_cusw_torque_last = 0;
 
   static const CanMsg CHRYSLER_CUSW_TX_MSGS[] = {
     {0x1F6U, 0, 4, .check_relay = true},
@@ -24,7 +29,7 @@ static void chrysler_cusw_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x1ECU, 0U)) {
     // Signal: EPS_STATUS.TORQUE_MOTOR
     int torque_meas_new = ((msg->data[3] & 0xFU) << 8) + msg->data[4] - 2048U;
-    update_sample(&torque_meas, torque_meas_new);
+    update_sample(&safety.torque_meas, torque_meas_new);
   }
 
   if (msg_matches(msg, 0x2ECU, 0U)) {
@@ -35,17 +40,17 @@ static void chrysler_cusw_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, 0x1E4U, 0U)) {
     // Signal: BRAKE_1.VEHICLE_SPEED
-    vehicle_moving = (((msg->data[4] & 0x7U) << 8) + msg->data[5]) != 0U;
+    safety.vehicle_moving = (((msg->data[4] & 0x7U) << 8) + msg->data[5]) != 0U;
   }
 
   if (msg_matches(msg, 0x1FEU, 0U)) {
     // Signal: ACCEL_GAS.GAS_HUMAN
-    gas_pressed = msg->data[1] != 0U;
+    safety.gas_pressed = msg->data[1] != 0U;
   }
 
   if (msg_matches(msg, 0x1E8U, 0U)) {
     // Signal: BRAKE_3.DRIVER_BRAKE_SWITCH
-    brake_pressed = GET_BIT(msg, 18U);
+    safety.brake_pressed = GET_BIT(msg, 18U);
   }
 }
 
@@ -62,17 +67,33 @@ static bool chrysler_cusw_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
 
   if (msg->addr == 0x1F6U) {
+    static uint32_t chrysler_cusw_last_allowed_ts = 0U;
+    static uint32_t chrysler_cusw_last_tx_ts = 0U;
     // Signal: LKAS_COMMAND.STEERING_TORQUE
     int desired_torque = ((msg->data[0]) << 3) | ((msg->data[1] & 0xE0U) >> 5);
     desired_torque -= 1024;
 
     // Signal: LKAS_COMMAND.LKAS_CONTROL_BIT
     const bool steer_req = GET_BIT(msg, 12U);
-    if (steer_torque_cmd_checks(desired_torque, steer_req, CHRYSLER_CUSW_STEERING_LIMITS)) {
-      tx = false;
-      // FIXME: too many problems here right now, hotwire things while investigating
-      // tx = true;
+    const uint32_t now = microsecond_timer_get();
+    if (safety.controls_allowed) {
+      tx = !steer_torque_cmd_checks(desired_torque, steer_req, CHRYSLER_CUSW_STEERING_LIMITS);
+      chrysler_cusw_last_allowed_ts = now;
+    } else {
+      // Reset generic steering history for re-engagement. Zero is always safe.
+      tx = !steer_torque_cmd_checks(0, false, CHRYSLER_CUSW_STEERING_LIMITS);
+      if (desired_torque != 0) {
+        const int step = CHRYSLER_CUSW_STEERING_LIMITS.max_rate_down;
+        const int last = chrysler_cusw_torque_last;
+        const bool unwinding = ((last > step) && (desired_torque == (last - step))) ||
+                               ((last < -step) && (desired_torque == (last + step)));
+        tx = tx && steer_req && unwinding &&
+             (safety_get_ts_elapsed(now, chrysler_cusw_last_tx_ts) <= 50000U) &&
+             (safety_get_ts_elapsed(now, chrysler_cusw_last_allowed_ts) <= 1000000U);
+      }
     }
+    chrysler_cusw_torque_last = tx ? desired_torque : 0;
+    chrysler_cusw_last_tx_ts = now;
   }
 
   if (msg->addr == 0x2FAU) {
@@ -80,7 +101,7 @@ static bool chrysler_cusw_tx_hook(const CANPacket_t *msg) {
     // Signal: CRUISE_BUTTONS.ACC_Resume
     const bool is_cancel = GET_BIT(msg, 0U);
     const bool is_resume = GET_BIT(msg, 4U);
-    const bool allowed = is_cancel || (is_resume && controls_allowed);
+    const bool allowed = is_cancel || (is_resume && safety.controls_allowed);
     if (!allowed) {
       tx = false;
     }

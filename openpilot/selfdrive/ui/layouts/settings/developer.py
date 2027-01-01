@@ -30,7 +30,7 @@ DESCRIPTIONS = {
     "<b>WARNING: openpilot longitudinal control is in alpha for this car and may disable Automatic Emergency Braking (AEB).</b><br><br>" +
     "On this car, openpilot defaults to the car's built-in ACC instead of openpilot's longitudinal control. " +
     "This saves a request for openpilot longitudinal control; an exact vehicle check and verified takeover are required at startup. " +
-    "Enabling Experimental mode is recommended when enabling openpilot longitudinal control alpha. " +
+    "Enabling End to End is recommended when enabling openpilot longitudinal control alpha. " +
     "Changing this setting will restart openpilot if the car is powered on."
   ),
   'cellular_disabled': tr_noop(
@@ -39,6 +39,13 @@ DESCRIPTIONS = {
   ),
 }
 
+
+
+def _volvo_v40_alpha_long_warning() -> str:
+  """What Alpha Longitudinal turns on for the Volvo V40 (handoff 0.61), shown in the toggle and its confirmation."""
+  from openpilot.starpilot.car.volvo.vehicle_settings import ALPHA_LONG_WARNING, is_v40
+  cp = ui_state.CP
+  return " " + ALPHA_LONG_WARNING if cp is not None and is_v40(cp.carFingerprint) else ""
 
 class DeveloperLayout(Widget):
   def __init__(self, on_open_arabesque: Callable | None = None, arabesque_available: Callable[[], bool] = lambda: False):
@@ -88,7 +95,7 @@ class DeveloperLayout(Widget):
 
     self._alpha_long_toggle = toggle_item(
       lambda: tr("openpilot Longitudinal Control (Alpha)"),
-      description=lambda: tr(DESCRIPTIONS["alpha_longitudinal"]),
+      description=lambda: tr(DESCRIPTIONS["alpha_longitudinal"]) + _volvo_v40_alpha_long_warning(),
       initial_state=self._params.get_bool("AlphaLongitudinalEnabled"),
       callback=self._on_alpha_long_enabled,
       enabled=lambda: ui_state.is_offroad(),
@@ -149,10 +156,11 @@ class DeveloperLayout(Widget):
       item.set_visible(not self._is_release)
 
     # CP gating
-    if ui_state.CP is not None:
-      alpha_avail = (meb_settings_capable(ui_state.CP) if ui_state.CP.brand == 'volkswagen' and ui_state.CP.carFingerprint in MEB_CARS
-                     else ui_state.CP.alphaLongitudinalAvailable or ioniq6_alpha_long_available(ui_state.CP))
-      if not alpha_avail or (self._is_release and not (meb_settings_capable(ui_state.CP) or ford_release_long_available(ui_state.CP))):
+    cp = ui_state.CP
+    if cp is not None:
+      alpha_avail = (meb_settings_capable(cp) if cp.brand == 'volkswagen' and cp.carFingerprint in MEB_CARS
+                     else cp.alphaLongitudinalAvailable or ioniq6_alpha_long_available(cp) or cp.brand == 'volvo')
+      if not alpha_avail or (self._is_release and not (meb_settings_capable(cp) or ford_release_long_available(cp))):
         self._alpha_long_toggle.set_visible(False)
       else:
         self._alpha_long_toggle.set_visible(True)
@@ -227,10 +235,11 @@ class DeveloperLayout(Widget):
     if state:
       def confirm_callback(result: DialogResult):
         if result == DialogResult.CONFIRM:
-          if (not ui_state.is_offroad() or ui_state.CP is None or
-              not (meb_settings_capable(ui_state.CP) if ui_state.CP.brand == 'volkswagen' and ui_state.CP.carFingerprint in MEB_CARS
-                     else ui_state.CP.alphaLongitudinalAvailable or ioniq6_alpha_long_available(ui_state.CP)) or
-              self._is_release and not (meb_settings_capable(ui_state.CP) or ford_release_long_available(ui_state.CP))):
+          cp = ui_state.CP
+          if (not ui_state.is_offroad() or cp is None or
+              not (meb_settings_capable(cp) if cp.brand == 'volkswagen' and cp.carFingerprint in MEB_CARS
+                     else cp.alphaLongitudinalAvailable or ioniq6_alpha_long_available(cp) or cp.brand == 'volvo') or
+              self._is_release and not (meb_settings_capable(cp) or ford_release_long_available(cp))):
             self._alpha_long_toggle.action_item.set_state(False)
             return
           self._params.put_bool("AlphaLongitudinalEnabled", True, block=True)

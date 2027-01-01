@@ -48,6 +48,7 @@ struct can_frame {
 class Panda {
 private:
   std::unique_ptr<PandaCommsHandle> handle;
+  bool standby_configured = false;
 
 public:
   Panda(std::string serial, uint32_t bus_offset=0);
@@ -66,7 +67,7 @@ public:
   cereal::PandaState::PandaType get_hw_type();
   void set_safety_model(cereal::CarParams::SafetyModel safety_model, uint16_t safety_param=0U);
   void set_alternative_experience(uint16_t alternative_experience);
-  std::string serial_read(int port_number = 0);
+  std::string serial_read(double deadline_ms, bool comma_three = false);
   void set_uart_baud(int uart, int rate);
   void set_fan_speed(uint16_t fan_speed);
   uint16_t get_fan_speed();
@@ -78,9 +79,9 @@ public:
   std::optional<std::vector<uint8_t>> get_firmware_version();
   bool up_to_date();
   std::optional<std::string> get_serial();
-  void set_power_saving(bool power_saving);
+  void update_power_saving(bool current, bool desired, bool standby_can1);
   void enable_deepsleep();
-  void send_heartbeat(bool engaged);
+  void send_heartbeat(bool engaged, uint16_t shutdown_state);
   bool set_aol_axis_request(uint8_t axis_mask);
   bool stage_preap_pedal(const std::array<uint16_t, 24> &words);
   bool matches_preap_pedal(const std::array<uint16_t, 24> &words);

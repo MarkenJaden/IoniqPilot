@@ -275,7 +275,7 @@ assert(measuredText.includes('Recorded baseline') && measuredText.includes(measu
 assert.match(measuredText, /0\s+saved/)
 assert(measuredText.includes('No pending trial reported'))
 assert(!measuredText.includes('Awaiting next-drive measurement'), 'Recorded analysis without a saved trial must not invent a pending trial')
-assert(measuredText.includes('No interpolation or delay alignment'))
+assert(measuredText.includes('without interpolation or delay alignment'))
 assert(measuredText.includes('22 / 24 original controller and encoder windows passed'))
 assert(measuredText.includes('candidate triggered an encoder limiter'))
 ctx.report.current.details['Controller and encoder check windows']=[35,35]
@@ -328,7 +328,7 @@ for (const state of [{ parked: true }, { parked: false }, { parked: true }, { pa
   const defaults = Object.fromEntries(Object.entries(GalaxySettingRow.props)
     .filter(([, prop]) => Object.hasOwn(prop, 'default')).map(([name, prop]) => [name, prop.default]))
   const settingContext = { ...defaults, ...GalaxySettingRow.data(), ...props,
-    saveValue: props.saveValue || props['save-value'] }
+    saveValue: props.saveValue || props['save-value'], $nextTick: async () => {} }
   assert.equal(typeof settingContext.saveValue, 'function')
   for (const [name, fn] of Object.entries(GalaxySettingRow.methods)) settingContext[name] = fn.bind(settingContext)
   for (const [name, get] of Object.entries(GalaxySettingRow.computed)) Object.defineProperty(settingContext, name, { get: () => get.call(settingContext) })

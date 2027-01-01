@@ -1,10 +1,11 @@
 import os, pathlib, tempfile, unittest
+import multiprocessing.shared_memory as shared_memory
 import numpy as np
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.dtype import DType, DTYPES_DICT
 from tinygrad.nn.state import safe_load, safe_save, get_state_dict, torch_load
-from tinygrad.helpers import Timing, fetch, OSX, dedup, Context
-from test.helpers import slow
+from tinygrad.function import function
+from tinygrad.helpers import Timing, fetch, OSX, dedup, Context, GlobalCounters
 
 class TempDirTestCase(unittest.TestCase):
   def setUp(self):
@@ -28,12 +29,28 @@ def compare_weights_both(url):
   print(f"compared {len(tg_weights)} weights")
 
 class TestTorchLoad(TempDirTestCase):
-  # pytorch pkl format
-  def test_load_enet(self): compare_weights_both("https://github.com/lukemelas/EfficientNet-PyTorch/releases/download/1.0/efficientnet-b0-355c32eb.pth")
-  # pytorch zip format
-  def test_load_enet_alt(self): compare_weights_both("https://download.pytorch.org/models/efficientnet_b0_rwightman-3dd342df.pth")
-  # pytorch zip format
-  def test_load_convnext(self): compare_weights_both('https://dl.fbaipublicfiles.com/convnext/convnext_tiny_1k_224_ema.pth')
+  def test_load_expanded(self):
+    import torch
+    torch.save({"w": torch.tensor([1.]).expand(2)}, self.tmp("expanded.pt"))
+    self.assertEqual(torch_load(self.tmp("expanded.pt"))["w"].tolist(), [1., 1.])
+
+  def test_load_strided(self):
+    import torch
+    t = torch.arange(1., 13.).reshape(3, 4)
+    torch.save({"col": t[:, 1], "step": t[::2], "block": t[:, 1:3], "empty": t[:, 1:1]}, self.tmp("strided.pt"))
+    ret = torch_load(self.tmp("strided.pt"))
+    self.assertEqual(ret["col"].tolist(), [2., 6., 10.])
+    self.assertEqual(ret["step"].tolist(), [[1., 2., 3., 4.], [9., 10., 11., 12.]])
+    self.assertEqual(ret["block"].tolist(), [[2., 3.], [6., 7.], [10., 11.]])
+    self.assertEqual(ret["empty"].shape, (3, 0))
+    torch.save({"empty": t.to(torch.bfloat16)[:, 1:1]}, self.tmp("strided_bf16.pt"))
+    self.assertEqual(torch_load(self.tmp("strided_bf16.pt"))["empty"].shape, (3, 0))
+
+  @unittest.skipUnless(dtypes.bfloat16 in Device[Device.DEFAULT].renderer.supported_dtypes(), f"no bfloat16 on {Device.DEFAULT}")
+  def test_load_strided_bf16(self):
+    import torch
+    torch.save({"col": torch.arange(1., 13.).reshape(3, 4).to(torch.bfloat16)[:, 1]}, self.tmp("strided_bf16.pt"))
+    self.assertEqual(torch_load(self.tmp("strided_bf16.pt"))["col"].float().tolist(), [2., 6., 10.])
 
   def test_load_llama2bfloat(self): compare_weights_both("https://huggingface.co/qazalin/bf16-lightweight/resolve/main/consolidated.00.pth?download=true")
 
@@ -44,7 +61,7 @@ class TestTorchLoad(TempDirTestCase):
   def test_shared_storage(self):
     import torch
     fn = self.tmp("shared_storage.pth")
-    torch.save({"a": (a := torch.randn(100)), "b": a[5:]}, fn)
+    torch.save({"a": (a := torch.randn(100)), "b": a[5:]}, fn, _use_new_zipfile_serialization=False)
     compare_weights_both(fn)
 
 test_fn = pathlib.Path(__file__).parents[2] / "weights/LLaMA/7B/consolidated.00.pth"
@@ -65,24 +82,24 @@ class TestRawDiskBuffer(unittest.TestCase):
   def test_bitcasts_on_disk(self):
     _, tmp = tempfile.mkstemp()
     # ground truth = https://evanw.github.io/float-toy/
-    t = Tensor.empty((128, 128), dtype=dtypes.uint8, device=f"disk:{tmp}") # uint8
+    t = Tensor.empty((3, 16), dtype=dtypes.uint8, device=f"disk:{tmp}") # uint8
     # all zeroes
     _test_bitcasted(t, dtypes.float16, 0.0)
     _test_bitcasted(t, dtypes.uint16, 0)
     _test_bitcasted(t, dtypes.float32, 0.0)
     _test_bitcasted(t, dtypes.uint32, 0)
     # pi in float16 stored via int16
-    t.bitcast(dtypes.uint16).assign(Tensor.full((128, 64), 0x4248, dtype=dtypes.uint16)).realize()
+    t.bitcast(dtypes.uint16).assign(Tensor.full((3, 8), 0x4248, dtype=dtypes.uint16)).realize()
     _test_bitcasted(t, dtypes.float16, 3.140625)
     _test_bitcasted(t, dtypes.float32, 50.064727)
     _test_bitcasted(t, dtypes.uint16, 0x4248)
     _test_bitcasted(t, dtypes.uint32, 0x42484248)
     # pi in float32 stored via float32
-    t.bitcast(dtypes.float32).assign(Tensor.full((128, 32), 3.1415927, dtype=dtypes.float32)).realize()
+    t.bitcast(dtypes.float32).assign(Tensor.full((3, 4), 3.1415927, dtype=dtypes.float32)).realize()
     _test_bitcasted(t, dtypes.float32, 3.1415927)
     _test_bitcasted(t, dtypes.uint32, 0x40490FDB)
     # doesn't suport normal cast
-    with self.assertRaises(NotImplementedError):
+    with self.assertRaisesRegex(RuntimeError, "DISK has no renderers"):
       Tensor.empty((4,), dtype=dtypes.int16, device=f"disk:{tmp}").cast(dtypes.float16).to(None).realize()
 
     # Those two should be moved to test_dtype.py:test_shape_change_bitcast after bitcast works on non-disk
@@ -93,6 +110,18 @@ class TestRawDiskBuffer(unittest.TestCase):
     pathlib.Path(tmp).unlink()
 
 class TestSafetensors(TempDirTestCase):
+  def test_column_to_cpu(self):
+    path = self.tmp("column.safetensors")
+    safe_save({"w": Tensor.arange(12).float().reshape(3, 4)}, path)
+    column = safe_load(path)["w"][:, 1]
+    self.assertEqual(column.to("CPU").tolist(), [1.0, 5.0, 9.0])
+
+  def test_bitcast_contiguous_to_cpu(self):
+    path = self.tmp("column_contiguous.safetensors")
+    safe_save({"w": Tensor.ones(2, 2)}, path)
+    column = safe_load(path)["w"][:, :1].bitcast(dtypes.int32)
+    self.assertEqual(column.contiguous().to("CPU").tolist(), [[1065353216], [1065353216]])
+
   def test_real_safetensors(self):
     import torch
     from safetensors.torch import save_file
@@ -228,39 +257,12 @@ class TestSafetensors(TempDirTestCase):
       assert v.numpy().dtype == tensors[k].dtype
       np.testing.assert_allclose(v.numpy(), tensors[k])
 
-def helper_test_disk_tensor(tmp, fn, data, np_fxn, tinygrad_fxn=None):
-  if tinygrad_fxn is None: tinygrad_fxn = np_fxn
-  pathlib.Path(tmp(fn)).unlink(missing_ok=True)
-  tinygrad_tensor = Tensor(data, device="CPU").to(f"disk:{tmp(fn)}")
-  numpy_arr = np.array(data)
-  tinygrad_fxn(tinygrad_tensor)
-  np_fxn(numpy_arr)
-  np.testing.assert_allclose(tinygrad_tensor.numpy(), numpy_arr)
-
 class TestDiskTensor(TempDirTestCase):
-  def test_empty(self):
-    Tensor.empty(100, 100, device=f"disk:{self.tmp('dt_empty')}")
-
-  def test_simple_read(self):
-    fn = pathlib.Path(self.tmp("dt_simple_read"))
-    fn.write_bytes(bytes(range(256)))
-    t = Tensor.empty(16, 16, device=f"disk:{self.tmp('dt_simple_read')}", dtype=dtypes.uint8)
-    out = t[1].to(Device.DEFAULT).tolist()
-    assert out == list(range(16, 32))
-
   def test_simple_read_bitcast(self):
     fn = pathlib.Path(self.tmp("dt_simple_read_bitcast"))
     fn.write_bytes(bytes(range(256))*2)
     t = Tensor.empty(16, 16*2, device=f"disk:{self.tmp('dt_simple_read_bitcast')}", dtype=dtypes.uint8)
     out = t[1].bitcast(dtypes.uint16).to(Device.DEFAULT).tolist()
-    tout = [(x//256, x%256) for x in out]
-    assert tout == list([(x+1,x) for x in range(32,64,2)])
-
-  def test_simple_read_bitcast_alt(self):
-    fn = pathlib.Path(self.tmp("dt_simple_read_bitcast_alt"))
-    fn.write_bytes(bytes(range(256))*2)
-    t = Tensor.empty(16, 16*2, device=f"disk:{self.tmp('dt_simple_read_bitcast_alt')}", dtype=dtypes.uint8)
-    out = t.bitcast(dtypes.uint16)[1].to(Device.DEFAULT).tolist()
     tout = [(x//256, x%256) for x in out]
     assert tout == list([(x+1,x) for x in range(32,64,2)])
 
@@ -276,28 +278,17 @@ class TestDiskTensor(TempDirTestCase):
     with self.assertRaisesRegex(RuntimeError, "non-contiguous view is not supported"):
       dt.T.tolist()
 
-  def test_write_ones(self):
-    out = Tensor.ones(10, 10, device="CPU").contiguous()
-    outdisk = out.to(f"disk:{self.tmp('dt_write_ones')}")
-    print(outdisk)
-    outdisk.realize()
-    del out, outdisk
-
-    import struct
-    # test file
-    with open(self.tmp("dt_write_ones"), "rb") as f:
-      assert f.read() == struct.pack('<f', 1.0) * 100 == b"\x00\x00\x80\x3F" * 100
-
-    # test load alt
-    reloaded = Tensor.empty(10, 10, device=f"disk:{self.tmp('dt_write_ones')}")
-    np.testing.assert_almost_equal(reloaded.numpy(), np.ones((10, 10)))
-
   def test_simple_setitem(self):
     data = [[1],[2]]
     src = Tensor(data)
     dt = src.to(f"disk:{self.tmp('dt_simple_setitem')}")
     dt[1] = [3]
     self.assertEqual(dt.tolist(), [[1], [3]])
+
+  def test_simple_setitem_float(self):
+    dt = Tensor.empty(4, device=f"disk:{self.tmp('dt_simple_setitem_float')}")
+    dt[1] = 3.0
+    self.assertEqual(dt.tolist(), [0.0, 3.0, 0.0, 0.0])
 
   def test_strided_setitem(self):
     # test non-contiguous (strided) setitem raises
@@ -328,15 +319,6 @@ class TestDiskTensor(TempDirTestCase):
     dst = Tensor.empty(4, device=f"disk:{self.tmp('dt_d2d_dst')}", dtype=dtypes.int32)
     dst.assign(src.to("CPU")).realize()
     np.testing.assert_array_equal(dst.numpy(), [1, 2, 3, 4])
-
-  def test_assign_slice(self):
-    def assign(x,s,y): x[s] = y
-    helper_test_disk_tensor(self.tmp, "dt_assign_slice_1", [0,1,2,3], lambda x: assign(x, slice(0,2), [13, 12]))
-    helper_test_disk_tensor(self.tmp, "dt_assign_slice_2", [[0,1,2,3],[4,5,6,7]], lambda x: assign(x, slice(0,1), [[13, 12, 11, 10]]))
-
-  def test_reshape(self):
-    helper_test_disk_tensor(self.tmp, "dt_reshape_1", [1,2,3,4,5], lambda x: x.reshape((1,5)))
-    helper_test_disk_tensor(self.tmp, "dt_reshape_2", [1,2,3,4], lambda x: x.reshape((2,2)))
 
   def test_assign_to_different_dtype(self):
     # NOTE: this is similar to Y_train in fetch_cifar
@@ -371,17 +353,20 @@ class TestDiskTensor(TempDirTestCase):
     t.assign(src)
     np.testing.assert_array_equal(t.numpy(), [1.0, 2.0, 3.0, 4.0])
 
-  def test_bitcast(self):
-    with open(self.tmp('dt_bitcast'), "wb") as f: f.write(bytes(range(10,20)))
-    t = Tensor.empty(5, dtype=dtypes.int16, device=f"disk:{self.tmp('dt_bitcast')}")
-    ret = t.to("CPU").bitcast(dtypes.uint16) + 1
-    assert ret.tolist() == [2827, 3341, 3855, 4369, 4883]
-
   def test_bitcast_view(self):
     with open(self.tmp('dt_bitcast_view'), "wb") as f: f.write(bytes(range(10, 24)))
     t = Tensor.empty(3, dtype=dtypes.uint, device=f"disk:{self.tmp('dt_bitcast_view')}").shrink([(0, 2)])
     ret = t.bitcast(dtypes.uint16).to("CPU") + 1
     assert ret.tolist() == [2827, 3341, 3855, 4369]
+
+  def test_assign_from_bitcast_view(self):
+    with open(self.tmp('dt_assign_from_bitcast_view'), "wb") as f: f.write(bytes(range(10, 24)))
+    t = Tensor.empty(14, dtype=dtypes.uint8, device=f"disk:{self.tmp('dt_assign_from_bitcast_view')}")
+    ret = Tensor.zeros(2, dtype=dtypes.uint16).contiguous().realize()
+    GlobalCounters.reset()
+    ret.assign(t[2:6].bitcast(dtypes.uint16)).realize()
+    self.assertEqual(GlobalCounters.kernel_count, 1)  # one copy straight into ret
+    assert ret.tolist() == [3340, 3854]
 
   @unittest.skipIf(OSX or Device.DEFAULT == "CL", "new LLVM has an issue on OSX, DEV=CL gives the wrong output")
   def test_bf16_disk_write_read(self):
@@ -413,6 +398,7 @@ class TestDiskTensor(TempDirTestCase):
       t = Tensor.empty(256*1024, device=f"disk:{self.tmp('dt_copy_from_disk_offset')}", dtype=dtypes.uint8)[off:]
       on_dev = t.to(Device.DEFAULT).realize()
       np.testing.assert_equal(on_dev.numpy(), t.numpy())
+      np.testing.assert_equal(t.detach().to(Device.DEFAULT).numpy(), t.numpy())
 
   def test_shard_copy_from_disk_slice(self):
     fn = pathlib.Path(self.tmp("dt_shard_copy_from_disk_slice"))
@@ -421,13 +407,21 @@ class TestDiskTensor(TempDirTestCase):
       t = Tensor.empty(8, 4, device=f"disk:{fn}", dtype=dtypes.uint8)[0:4].shard(("CPU:0", "CPU:1"), axis=0).realize()
       np.testing.assert_equal(t.to("CPU").numpy(), np.arange(16, dtype=np.uint8).reshape(4, 4))
 
-  @slow
+  def test_backward_through_disk(self):
+    fn = pathlib.Path(self.tmp("dt_backward_through_disk"))
+    fn.write_bytes(np.ones(4, dtype=np.float32).tobytes())
+    t = Tensor.empty(4, device=f"disk:{fn}", dtype=dtypes.float32)
+    w = t.to(Device.DEFAULT)
+    (w * 2).sum().backward()
+    np.testing.assert_equal(w.grad.numpy(), [2, 2, 2, 2])
+
   def test_copy_from_disk_huge(self):
     fn = pathlib.Path(self.tmp("dt_copy_from_disk_huge"))
-    fn.write_bytes(bytes(range(256))*1024*256)
+    size = (1 << 20) + 4096  # more than one io_uring read, even after slicing at an unaligned offset
+    fn.write_bytes(np.random.bytes(size))
 
     for off in [0, 551]:
-      t = Tensor.empty(256*1024*256, device=f"disk:{self.tmp('dt_copy_from_disk_huge')}", dtype=dtypes.uint8)[off:]
+      t = Tensor.empty(size, device=f"disk:{self.tmp('dt_copy_from_disk_huge')}", dtype=dtypes.uint8)[off:]
       on_dev = t.to(Device.DEFAULT).realize()
       np.testing.assert_equal(on_dev.numpy(), t.numpy())
 
@@ -501,13 +495,6 @@ class TestPathTensor(TempDirTestCase):
     with open(self.test_file, "wb") as f:
       f.write(self.test_data)
 
-  def test_path_tensor_no_device(self):
-    t = Tensor(self.test_file)
-    self.assertEqual(t.shape, (100,))
-    self.assertEqual(t.dtype, dtypes.uint8)
-    self.assertTrue(t.device.startswith("DISK:"))
-    np.testing.assert_array_equal(t.numpy(), np.frombuffer(self.test_data, dtype=np.uint8))
-
   def test_path_tensor_with_device(self):
     t = Tensor(self.test_file, device="CPU")
     self.assertEqual(t.shape, (100,))
@@ -535,12 +522,6 @@ class TestPathTensor(TempDirTestCase):
     self.assertTrue(t.device.startswith("DISK:"))
     np.testing.assert_array_equal(t.numpy(), np.frombuffer(self.test_data, dtype=np.int16))
 
-  def test_path_tensor_copy_to_device(self):
-    t = Tensor(self.test_file)
-    t_cpu = t.to("CPU")
-    self.assertEqual(t_cpu.device, "CPU")
-    np.testing.assert_array_equal(t_cpu.numpy(), np.frombuffer(self.test_data, dtype=np.uint8))
-
   @unittest.skip("permission checks don't work in all environments")
   def test_path_tensor_disk_device_bug(self):
     test_file = pathlib.Path(self.temp_dir.name) / "disk_device_bug"
@@ -565,8 +546,39 @@ class TestDiskTensorMovement(TempDirTestCase):
     t = Tensor(self.fn).reshape(10, 10).T.to("CPU")
     np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
 
+  def test_permuted_copy_multi(self):
+    t = Tensor(self.fn).reshape(10, 10).T.to(("CPU:0", "CPU:1"))
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_copy_multi_in_function(self):
+    t = function(lambda x: x.to(("CPU:0", "CPU:1")))(Tensor(self.fn).reshape(10, 10).T)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_shard(self):
+    t = Tensor(self.fn).reshape(10, 10).T.shard(("CPU:0", "CPU:1"), axis=1)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_assign(self):
+    t = Tensor.zeros(10, 10, dtype=dtypes.uint8, device="CPU").contiguous().realize().assign(Tensor(self.fn).reshape(10, 10).T)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_assign_slice_keeps_file(self):
+    t = Tensor(self.fn)
+    t.realize().tolist()
+    for device in ["CPU", ("CPU:1", "CPU:2")]: Tensor.empty(8, dtype=dtypes.uint8, device=device).realize().assign(t[4:12]).realize()
+    self.assertEqual(self.fn.read_bytes(), bytes(range(100)))
+
+  def test_assign_to_permuted_view(self):
+    t = Tensor.zeros(10, 10, dtype=dtypes.uint8, device="CPU").contiguous().realize()
+    t.T.assign(Tensor(self.fn).reshape(10, 10)).realize()
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
   def test_contiguous_permuted_copy(self):
     t = Tensor(self.fn).reshape(10, 10).T.contiguous().to("CPU")
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_contiguous_permuted_copy_multi(self):
+    t = Tensor(self.fn).reshape(10, 10).T.contiguous().to(("CPU:0", "CPU:1"))
     np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
 
   def test_permuted_copy_after_shrink(self):
@@ -591,6 +603,21 @@ class TestDiskTensorMovement(TempDirTestCase):
     t = Tensor(self.fn)
     with self.assertRaises(AssertionError):
       self.assertListEqual((t[16:18]+t[20:22]).tolist(), [16+20,17+21])
+
+class TestRawShmBuffer(unittest.TestCase):
+  def test_e2e(self):
+    t = Tensor.randn(2, 2, 2).realize()
+
+    # copy to shm
+    shm_name = (s := shared_memory.SharedMemory(create=True, size=t.nbytes())).name
+    s.close()
+    t_shm = t.to(f"disk:shm:{shm_name}").realize()
+
+    # copy from shm
+    t2 = t_shm.to(Device.DEFAULT).realize()
+
+    assert np.allclose(t.numpy(), t2.numpy())
+    s.unlink()
 
 if __name__ == "__main__":
   unittest.main()

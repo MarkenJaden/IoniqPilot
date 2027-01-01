@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_MG_H
+#define SAFETY_MODES_MG_H
 
 #include "opendbc/safety/declarations.h"
 
@@ -73,24 +74,24 @@ static void mg_rx_hook(const CANPacket_t *msg) {
   // Vehicle speed
   if (msg_matches(msg, 0x23cU, 0U)) {
     float speed = (((msg->data[2] & 0x7FU) << 8) | msg->data[3]) * 0.015625;
-    vehicle_moving = speed > 0.0;
+    safety.vehicle_moving = speed > 0.0;
     UPDATE_VEHICLE_SPEED(speed * KPH_TO_MS);
   }
 
   // Gas pressed
   if (msg_matches(msg, 0xafU, 0U)) {
-    gas_pressed = msg->data[0] != 0U;
+    safety.gas_pressed = msg->data[0] != 0U;
   }
 
   // Driver torque
   if (msg_matches(msg, 0x1ecU, 0U)) {
     int torque_driver_new = (((msg->data[4] & 0x7U) << 8) | msg->data[5]) - 1024U;
-    update_sample(&torque_driver, torque_driver_new);
+    update_sample(&safety.torque_driver, torque_driver_new);
   }
 
   // Brake pressed
   if (msg_matches(msg, 0x1b6U, 0U)) {
-    brake_pressed = GET_BIT(msg, 10U);
+    safety.brake_pressed = GET_BIT(msg, 10U);
   }
 
   // Cruise state
@@ -146,3 +147,5 @@ const safety_hooks mg_hooks = {
   .compute_checksum = mg_compute_checksum,
   .get_counter = mg_get_counter,
 };
+
+#endif  // SAFETY_MODES_MG_H

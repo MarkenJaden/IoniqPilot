@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { SentryEventsFeed, SentryEventsPage, validSentryEvents } from '../web/js/sentry.js'
+import { SentryEventsFeed, SentryEventsPage, validSentryEvents, timeline, ago } from '../web/js/sentry.js'
 import { CamerasPage } from '../web/js/cameras.js'
+import { SettingsPage } from '../web/js/settings.js'
 const cameraTools = JSON.parse(readFileSync(new URL('../web/data/catalog.json', import.meta.url), 'utf8'))
-  .tools.find(tool => tool.path === '/cameras').children
+  .tools.find(tool => tool.path === '/controls/category/cameras').children
 
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve() }
 const eventId = 'a'.repeat(32)
@@ -20,12 +21,26 @@ assert.equal(validSentryEvents({ ...inventory, events: [{ ...inventory.events[0]
 assert.equal(validSentryEvents({ ...inventory, events: [inventory.events[0], inventory.events[0]] }), false)
 assert.equal(validSentryEvents({ ...inventory, source: 'remote' }), false)
 assert.match(SentryEventsPage.template, /device clock and may be inaccurate/)
-assert.match(SentryEventsPage.template, /<(?:img|BalancedImage)[^>]*event.images[^>]*api\/sentry\/image\//)
+assert.deepEqual(timeline([{ eventId: 'a', systemTimeMs: 1 }, { eventId: 'b', systemTimeMs: 3 }]).map(event => event.eventId), ['b', 'a'])
+assert.equal(ago(0, 30_000), 'just now')
+assert.equal(ago(0, 3 * 3600_000), '3h ago')
+assert.equal(ago(0, 2 * 86400_000), '2d ago')
+const stepper = { dates: ['2026-12-13', '2026-12-10', '2026-12-07'], stripDate: '2026-12-11' }
+assert.equal(SentryEventsPage.computed.older.call(stepper), '2026-12-10')
+assert.equal(SentryEventsPage.computed.newer.call(stepper), '2026-12-13')
+assert.equal(SentryEventsPage.computed.older.call({ ...stepper, stripDate: '2026-12-07' }), '')
+assert.match(SentryEventsPage.template, /<BalancedImage[^>]*imageUrl\(event, camera\(event\)\)/)
+assert.equal(SentryEventsPage.methods.imageUrl({ eventId }, 'cabin'), './api/sentry/image/' + eventId + '/cabin')
 assert.doesNotMatch(SentryEventsPage.template, /v-html|deleteEvent|Download/)
-assert.match(CamerasPage.template, /MenuTile v-for="tool in tools"/)
+assert.doesNotMatch(CamerasPage.template, /MenuTile v-for="tool in tools"/)
+assert.doesNotMatch(SentryEventsPage.template, /aria-label="Sentry views"/)
+for (const section of ["events", "settings"]) assert.match(SentryEventsPage.template, new RegExp(`id="sentry-panel-${section}"`))
+assert.match(SettingsPage.template, /id="sentry-panel-alerts"/)
+assert.match(SettingsPage.template, /<SentryNotifications/)
 assert.match(cameraTools.find(tool => tool.path === "/cameras/events").description, /View motion events/)
 const app = readFileSync(new URL('../web/js/app.js', import.meta.url), 'utf8')
 assert.match(app, /SentryEventsPage[^>]*\/cameras\/events[^>]*\/cameras\/sentry-settings/)
+assert.match(app, /:initial-tab="route.path === '\/cameras\/events' \? 'events' : 'settings'"/)
 
 function fixture() {
   const requests = [], states = [], timers = new Map()
@@ -112,3 +127,4 @@ assert.equal(page.$data.data, null)
 SentryEventsPage.beforeUnmount.call(page)
 assert.equal(listeners.size, 0)
 globalThis.document = priorDocument
+assert.match(SentryEventsPage.template, /<section id="sentry-panel-settings" aria-label="Sentry settings">\s*<h3>Settings<\/h3>/, 'Sentry settings have their own heading')

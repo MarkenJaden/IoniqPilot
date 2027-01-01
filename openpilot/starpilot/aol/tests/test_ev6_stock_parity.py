@@ -37,7 +37,7 @@ def packets(ci, tick, *, main=0, lkas=0):
   return result
 
 
-@pytest.mark.parametrize('main_action', [0, AOL_TOGGLE])
+@pytest.mark.parametrize('main_action', [0, AOL_TOGGLE, 17])
 def test_actual_card_stock_lkas_then_main_respects_saved_binding(main_action):
   with OpenpilotPrefix(), patch.dict(os.environ, {'SIMULATION': '1', 'AOL_REPLAY_RUNTIME': '0'}):
     saved = Params()
@@ -70,8 +70,10 @@ def test_actual_card_stock_lkas_then_main_respects_saved_binding(main_action):
         assert card.CS_prev.canValid and not card.CS_prev.canTimeout
         assert card.CS_prev.cruiseState.available
         if tick == 21:
+          assert card.aol_card_intent is not None
           assert card.aol_card_intent.allowed_latch
-      assert card.aol_card_intent.allowed_latch == (main_action == 0)
+      assert card.aol_card_intent is not None
+      assert card.aol_card_intent.allowed_latch == (main_action != AOL_TOGGLE)
       assert not card.last_actuators_output.torqueOutputCan  # No native permission was provided.
     finally:
       card.vehicle_startup.close()
@@ -92,13 +94,17 @@ def test_actual_controller_dash_follows_aol_without_changing_actuation(alpha):
     ci = CarInterface(stock.params(CAR.KIA_EV6))
     ci.CP.safetyConfigs[-1].safetyParam |= 0x800
   try:
-    parser = CANParser(DBC[CAR.KIA_EV6][Bus.pt], [('LKAS', 0)], ci.CC.CAN.ACAN)
+    from opendbc.car.hyundai.carcontroller import CarController
+
+    controller = ci.CC
+    assert isinstance(controller, CarController)
+    parser = CANParser(DBC[CAR.KIA_EV6][Bus.pt], [('LKAS', 0)], controller.CAN.ACAN)
     for tick in range(120):
       now = 10_000_000_000 + tick * 10_000_000
       ci.update([(now, packets(ci, tick))])
       command = structs.CarControl(enabled=40 <= tick < 80, latActive=20 <= tick < 60)
       _, frames = ci.apply(command.as_reader(), now)
-      steering = [frame for frame in frames if frame[0] == 0x50 and frame[2] == ci.CC.CAN.ACAN]
+      steering = [frame for frame in frames if frame[0] == 0x50 and frame[2] == controller.CAN.ACAN]
       assert len(steering) == 1
       parser.update([(now, steering)])
       values = parser.vl['LKAS']
@@ -223,3 +229,51 @@ def test_stock_held_main_rebinding_and_cancel_keep_physical_edges():
   assert owner.allowed_latch
   update([('cancel', True)], 10)
   assert owner.allowed_latch  # LKAS-mapped independent AOL survives unassigned cruise CANCEL.
+
+
+@pytest.mark.parametrize('identity', [*stock.STOCK_EV_CARS, 'civic'])
+def test_cruise_only_steering_is_independent(identity):
+  from openpilot.starpilot.aol.intent import read_settings
+  from openpilot.starpilot.aol.vehicle import create_intent, policy_for
+  from openpilot.starpilot.controllers.wheel_actions import CRUISE_ONLY
+
+  with OpenpilotPrefix():
+    saved = Params()
+    saved.put_bool('AlwaysOnLateral', True, block=True)
+    saved.put('MainCruiseButtonControl', CRUISE_ONLY, block=True)
+    saved.put('LKASButtonControl', AOL_TOGGLE, block=True)
+    if identity == 'civic':
+      from opendbc.car.honda.tests.test_stock_aol import final_cp
+      from opendbc.car.honda.values import CAR as HONDA
+      cp = final_cp(HONDA.HONDA_CIVIC_2022)
+    else:
+      cp = stock.params(identity)
+    owner = create_intent(cp, read_settings(saved), policy_for(cp))
+    assert owner.cruise_only
+    cs = structs.CarState(canValid=True, gearShifter='drive')
+    cs.cruiseState.available = True
+    now = 10_000_000_000
+
+    def tick(enabled, button=None):
+      nonlocal now
+      now += 10_000_000
+      cs.cruiseState.enabled = enabled
+      cs.buttonEvents = [] if button is None else [structs.CarState.ButtonEvent(type=button[0], pressed=button[1])]
+      owner.update(cs, now_ns=now, standard_enabled=enabled)
+      owner.observe_full_engagement(cs, enabled=enabled, active=enabled, source_ns=now, observation_valid=True,
+                                    now_ns=now, fault_active=False)
+      return owner.output(cs)
+
+    off, on = (False, True, False), (True, False, False)
+    assert tick(False) == off
+    assert tick(False, ('mainCruise', True)) == off
+    assert tick(True) == off
+    assert tick(True, ('mainCruise', False)) == off
+    assert tick(True, ('lkas', True)) == on
+    assert tick(True, ('lkas', False)) == on
+    assert tick(False) == on
+    assert tick(True) == on
+    assert tick(True, ('lkas', True)) == off
+    assert tick(True, ('lkas', False)) == off
+    assert tick(False) == off
+    assert tick(True) == off

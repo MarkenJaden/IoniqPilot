@@ -62,6 +62,7 @@ class FordFlags(IntFlag):
 class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
+  DELPHI_MRR_64 = 'FORD_CADS_64'
   STEER_ASSIST_DATA = 'ford_lincoln_base_pt'
 
 
@@ -337,6 +338,15 @@ FW_QUERY_CONFIG = FwQueryConfig(
       bus=0,
       logging=True,
     ) for block_id, ecus in ASBUILT_BLOCKS],
+    # Database tuning identifies the steering module by both strategy (F188) and data file (F10A).
+    # Keep the data file out of firmware matching and the targeted Lightning cold-wake retry.
+    Request(
+      [StdQueries.TESTER_PRESENT_REQUEST, b'\x22\xf1\x0a'],
+      [StdQueries.TESTER_PRESENT_RESPONSE, b'\x62\xf1\x0a'],
+      whitelist_ecus=[Ecu.eps],
+      bus=0,
+      logging=True,
+    ),
   ],
   extra_ecus=[
     (Ecu.engine, 0x7e0, None),        # Powertrain Control Module

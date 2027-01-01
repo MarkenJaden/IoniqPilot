@@ -106,10 +106,12 @@ class CompileTest(unittest.TestCase):
       run = make_run_stateful_supercombo(Model(), metadata)
       with self.assertRaisesRegex(ValueError, "Mapped stateful image queue is missing"):
         run(Tensor(np.zeros((2, 6, 4, 8), dtype=np.uint8)), queues["packed_npy_inputs"], history=queues["history"])
-      compile_jit(TinyJit(run, prune=True),
-                  lambda rng: {"warped": Tensor(rng.integers(0, 256, (2, 6, 4, 8), dtype=np.uint8), device="NPY").realize()},
-                  ("packed_npy_inputs", "mapped_gpu_image", "history"),
-                  partial(make_stateful_input_queues, metadata), validation_runs=3)
+      for warp_device in (Device.DEFAULT, "NPY"):
+        with self.subTest(warp_device=warp_device):
+          compile_jit(TinyJit(run, prune=True),
+                      lambda rng, device=warp_device: {"warped": Tensor(rng.integers(0, 256, (2, 6, 4, 8), dtype=np.uint8), device=device).realize()},
+                      ("packed_npy_inputs", "mapped_gpu_image", "history"),
+                      partial(make_stateful_input_queues, metadata), validation_runs=3)
 
   def test_legacy_stateful_queue_layout_and_values_remain_unchanged(self):
     from tinygrad import Context, Device
@@ -253,6 +255,33 @@ class CompileTest(unittest.TestCase):
       self.assertEqual(receipt["artifact_sha256"], model_compiler.sha256_file(output))
       self.assertEqual(receipt["artifact_size"], len(compiled))
       self.assertEqual(receipt["artifact_abi"], "tinygrad_single_v1_arena")
+
+  def test_native_build_has_its_own_compiler_name_and_receipt(self):
+    from openpilot.starpilot.models.chronos_plan import PLAN_FORMAT
+    from openpilot.starpilot.models.runtime_bridge.native import REVISION
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      (root / "driving_supercombo.onnx").write_bytes(stateful_onnx())
+      request = ["--model", "test", "--version", "v16", "--native", "--input-dir", str(root), "--output-dir", str(root)]
+
+      def compile_stub(command, **kwargs):
+        self.assertEqual(command[:3], [sys.executable, "-m", "openpilot.starpilot.models.compile_plan"])
+        Path(command[command.index("--output") + 1]).write_bytes(b"native plan")
+
+      with patch.object(model_compiler.subprocess, "run", side_effect=compile_stub):
+        model_compiler.main(request)
+      output = root / "test_driving_native_tinygrad.pkl"
+      receipt = json.loads(output.with_suffix(".build.json").read_text())
+      self.assertEqual((receipt["artifact_format"], receipt["compiler_revision"]), (PLAN_FORMAT, REVISION))
+      self.assertEqual(receipt["artifact_sha256"], model_compiler.sha256_file(output))
+      self.assertNotIn("artifact_abi", receipt)
+      for conflict in (["--gpu"], ["--frame-skip", "4"], ["--image-history-pipeline", "warp"]):
+        with self.subTest(conflict=conflict), patch("sys.stderr"), self.assertRaises(SystemExit):
+          model_compiler.main(request + conflict)
+      (root / "driving_supercombo.onnx").rename(root / "driving_vision.onnx")
+      (root / "driving_policy.onnx").write_bytes(stateful_onnx())
+      with self.assertRaisesRegex(ValueError, "--native requires"):
+        model_compiler.main(request)
 
   def test_bank_compiler_rejects_same_origin_valid_revision_mismatch(self):
     from openpilot.starpilot.models import catalog

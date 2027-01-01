@@ -26,13 +26,17 @@ from openpilot.starpilot.sentry_mode import web_push, relay_enrollment
 from openpilot.starpilot.sentry_mode.relay_config import DEFAULT_RELAY_URL
 
 CHANNELS = ('webPush', 'discord', 'webhook', 'ntfy', 'appPush')
+ALERT_TYPES = ('motion', 'battery')
 APP_PUSH_RELAY_URL = ''
 APP_IDS = ('com.starpilot.galaxy', 'link.firestar.companion', 'link.galaxy.bluetooth.natehuby76')
 MAX_STATE_BYTES = 1024 * 1024
 MAX_JOBS = 512
 MAX_AGE = 86400
+TEST_PHOTO_AGE = 900
+MAX_TEST_PHOTOS = 4
 MAX_ATTEMPTS = 4
 RETRY_SECONDS = (30, 120, 600, 600)
+EVENTS_RESCAN_S = 60.0  # longest a tick reuses unchanged stored events (see _events)
 ID = re.compile(r'[0-9a-f]{32}\Z')
 JOB_FIELDS = {'eventId', 'kind', 'channel', 'generation', 'subscriptionId', 'created', 'next', 'attempts', 'state', 'error'}
 
@@ -83,9 +87,11 @@ class NotificationOwner:
     self.stop = threading.Event()
     self.thread = None
     self.state = fresh_state()
+    self.test_photos: dict[str, tuple[float, bytes]] = {}
     self.available = True
     self.lock_fd = None
     self.saved_bytes = None
+    self.events_cache: tuple | None = None  # (store signature, monotonic time, snapshot events)
     try:
       directory = self._directory()
       try:
@@ -165,11 +171,19 @@ class NotificationOwner:
 
   def _validate_state(self, state: dict) -> None:
     relay_enrollment.validate(state.get('relayEnrollment') if isinstance(state, dict) else None)
-    if (type(state) is not dict or set(state) != set(fresh_state()) or type(state['version']) is not int or state['version'] != 1 or
+    if (type(state) is not dict or set(state) - {'alerts'} != set(fresh_state()) or type(state['version']) is not int or state['version'] != 1 or
         type(state['channels']) is not dict or set(state['channels']) != set(CHANNELS) or
         type(state['subscriptions']) is not list or len(state['subscriptions']) > 16 or
         type(state['jobs']) is not dict or len(state['jobs']) > MAX_JOBS or type(state['queueFull']) is not bool):
       raise ValueError('Invalid notification state')
+    if 'alerts' in state:
+      alerts = state['alerts']
+      if type(alerts) is not dict or set(alerts) != set(ALERT_TYPES):
+        raise ValueError('Invalid notification alerts')
+      for alert in alerts.values():
+        if (type(alert) is not dict or set(alert) != {'enabled', 'since'} or type(alert['enabled']) is not bool or
+            type(alert['since']) not in (int, float) or not 0 <= alert['since'] < 2**63):
+          raise ValueError('Invalid notification alert')
     if type(state['vapid']) is not str or len(state['vapid']) > 4096:
       raise ValueError('Invalid notification push key')
     if state['vapid']:
@@ -248,7 +262,9 @@ class NotificationOwner:
       if not self.available:
         raise NotificationUnavailable('Notification storage is unavailable')
       jobs = self.state['jobs']
+      alerts = self.state.get('alerts', {})
       result = {'schemaVersion': 1, 'channels': {}, 'queueFull': self.state['queueFull'],
+                'alerts': {name: alerts.get(name, {'enabled': True})['enabled'] for name in ALERT_TYPES},
                 'subscriptionCount': len(self.state['subscriptions']),
                 'subscriptions': [{'id': sub['id']} for sub in self.state['subscriptions']],
                 'deliverySemantics': 'Retries may repeat delivery after an interrupted remote response.'}
@@ -401,6 +417,14 @@ class NotificationOwner:
         if type(payload[key]) is not str:
           raise ValueError('Choose a phone subscription')
         self.state['appSubscriptions'] = [sub for sub in self.state['appSubscriptions'] if sub[key] != payload[key]]
+      elif action == 'setAlert':
+        if set(payload) != {'action', 'alert', 'enabled'} or payload['alert'] not in ALERT_TYPES or type(payload['enabled']) is not bool:
+          raise ValueError('Choose a notification alert type')
+        alerts = self.state.setdefault('alerts', {name: {'enabled': True, 'since': 0} for name in ALERT_TYPES})
+        alerts[payload['alert']] = {'enabled': payload['enabled'], 'since': now}
+        for job in self.state['jobs'].values():
+          if job['state'] in ('queued', 'sending') and not self._alert_allowed(job['kind'], job['created']):
+            job['state'] = 'cancelled'
       elif action == 'test' and 'channel' not in payload:
         if set(payload) - {'action', 'target', 'id'} or payload.get('target', 'all') not in ('all', 'app'):
           raise ValueError('Choose a test target')
@@ -430,8 +454,55 @@ class NotificationOwner:
       self._save()
       return self.snapshot()
 
+  def photo_test(self, target_id: str, camera: str, jpeg: bytes, *, permitted) -> None:
+    if not isinstance(target_id, str) or re.fullmatch(r'[0-9a-f]{12}', target_id) is None or camera not in ('wide', 'cabin'):
+      raise ValueError('Choose a phone and camera')
+    if not isinstance(jpeg, bytes) or not 4 <= len(jpeg) <= 1_000_000 or not jpeg.startswith(b'\xff\xd8\xff'):
+      raise NotificationUnavailable('No fresh camera image')
+    with self.lock:
+      if not self.available:
+        raise NotificationUnavailable('Notification storage is unavailable')
+      if not permitted():
+        raise PermissionError('A current parked Galaxy session is required')
+      if not any(sub['id'] == target_id for sub in self.state['appSubscriptions']):
+        raise LookupError('Phone subscription not found')
+      if not self.state['channels']['appPush']['enabled'] or len(self.state['jobs']) >= MAX_JOBS:
+        raise NotificationUnavailable('Phone push is unavailable or its queue is full')
+      now = self.clock()
+      if sum(job['kind'] == 'test' and job['created'] > now - 60 for job in self.state['jobs'].values()) >= 4:
+        raise ValueError('Wait a minute before sending more tests')
+      event_id = uuid.uuid4().hex
+      self._enqueue({'eventId': event_id, 'kind': 'test', 'wallTimeNs': int(now * 1e9)},
+                    only='appPush', target_id=target_id)
+      try:
+        if not permitted():
+          raise PermissionError('Galaxy session or parked state changed')
+        self._save()
+      except (PermissionError, NotificationUnavailable, OSError):
+        self.state['jobs'] = {key: job for key, job in self.state['jobs'].items() if job['eventId'] != event_id}
+        raise
+      self._expire_test_photos(now)
+      if len(self.test_photos) >= MAX_TEST_PHOTOS:
+        del self.test_photos[next(iter(self.test_photos))]
+      self.test_photos[event_id] = (now + TEST_PHOTO_AGE, jpeg)
+
+  def _expire_test_photos(self, now):
+    self.test_photos = {event: photo for event, photo in self.test_photos.items() if photo[0] > now}
+
+  def test_image(self, event_id: str) -> bytes | None:
+    with self.lock:
+      self._expire_test_photos(self.clock())
+      photo = self.test_photos.get(event_id)
+      return photo[1] if photo else None
+
+  def _alert_allowed(self, kind: str, created: float) -> bool:
+    if kind == 'test' or 'alerts' not in self.state:
+      return True
+    alert = self.state['alerts']['battery' if kind == 'battery' else 'motion']
+    return alert['enabled'] and created > alert['since']
+
   def _enqueue(self, event: dict, *, only: str | None = None, target_id: str | None = None) -> None:
-    if event['kind'] == 'selfie':
+    if event['kind'] == 'selfie' or not self._alert_allowed(event['kind'], event['wallTimeNs'] / 1e9):
       return
     now = self.clock()
     for name, cfg in self.state['channels'].items():
@@ -472,7 +543,21 @@ class NotificationOwner:
         raise
       return remove()
 
+  def _events(self) -> list:
+    """Stored events, re-read when the directory changes or after EVENTS_RESCAN_S; the signature is taken before the scan."""
+    signature = getattr(self.store, 'signature', lambda: None)()
+    now = time.monotonic()
+    cached = self.events_cache
+    if signature is not None and cached is not None and cached[0] == signature and now - cached[1] < EVENTS_RESCAN_S:
+      return cached[2]
+    events = self.store.snapshot()['events']
+    self.events_cache = (signature, now, events) if signature is not None else None
+    return events
+
   def tick(self) -> None:
+    with self.lock:
+      if self.test_photos:
+        self._expire_test_photos(self.clock())
     with self.lock:
       if not self.available:
         return
@@ -492,14 +577,16 @@ class NotificationOwner:
       self.state['queueFull'] = False
       if not any(cfg["enabled"] for cfg in self.state["channels"].values()):
         return
-      snapshot = self.store.snapshot()
-      for event in snapshot['events']:
+      for event in self._events():
         if 0 <= now - event['wallTimeNs'] / 1e9 <= MAX_AGE:
           self._enqueue(event)
       for key, job in self.state['jobs'].items():
         if key not in self.state['jobs']:
           continue
         if job['state'] not in ('queued', 'sending'):
+          continue
+        if not self._alert_allowed(job['kind'], job['created']):
+          job['state'] = 'cancelled'
           continue
         cfg = self.state['channels'][job['channel']]
         sub = next((s['subscription'] for s in self.state['subscriptions'] if s['id'] == job['subscriptionId']), None)

@@ -10,11 +10,21 @@ from openpilot.starpilot.lateral.controller_selection import DOCUMENT_KEY as SEL
 from openpilot.starpilot.lateral.torque_runtime import factor_edit_supported
 from openpilot.starpilot.lateral.torque_settings import (
   DOCUMENT_KEY, LEGACY_KEYS, FieldChoice, LegacyMode, PlatformProfile, bounds as torque_bounds,
-  interpret_legacy, parse_document, replace_field, resolve_document, serialize_document,
+  interpret_legacy, matches_vehicle_value, parse_document, replace_field, resolve_document, serialize_document,
 )
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, TORQUE_CONFIRM_ACTIONS
 
 TORQUE_NUMBERS = LEGACY_KEYS
+
+
+def valid_torque_step(row: FeatureRow, value: float) -> bool:
+  if row.key not in ("torque:factor:value", "torque:friction:value") or not row.capability:
+    return False
+  supplied = row.capability[5 if row.key == "torque:factor:value" else 7]
+  # Galaxy steps from the minimum; native +/- starts at the vehicle tune and
+  # clamps at either endpoint. Both editors export numbers rounded to 8 places.
+  return any(abs(value - (base + round((value - base) / row.step) * row.step)) <= 1e-8
+             for base in (row.minimum, supplied, row.maximum))
 
 
 class TorqueFeature:
@@ -74,6 +84,15 @@ class TorqueFeature:
       reason = ("Parked only. Saved for the next drive; zero restores this stage's original baseline. " +
                 "Only changed settings are locked; the other settings continue Auto Learn.") if matches else (
                 "Vehicle tune, controller or effect definition changed. Reset this manual tune before editing.")
+      review = ""
+      if saved is not None and not matches:
+        review = "Your saved changes don’t match this steering setup. Restore the previous setup or reset your changes before accepting findings."
+        if saved.context[1] != current[1]:
+          previous = "StarPilot" if saved.context[1] == "starpilot" else "standard torque"
+          selected = "StarPilot" if current[1] == "starpilot" else "standard torque"
+          review = (f"Your changes are saved for the {previous} controller. Switch back in Steering & Torque to keep them, " +
+                    f"or reset your changes to tune the {selected} controller.")
+        reason = "Saved for a different steering setup."
       rows = []
       for name in NAMES:
         low, high = coordinate_bounds(name)
@@ -95,7 +114,7 @@ class TorqueFeature:
                     'Manual override. Auto Learn is locked for this setting.' if name in locked else 'Eligible for Auto Learn.'), **common))
       if saved is not None:
         rows.append(FeatureRow("torque:surface:reset", "Reset manual tune", "Reset", choices=("Reset",),
-          available=allowed, reason="Remove manual overrides, including any restored speed adjustments. Auto Learn history is preserved.", **common))
+          available=allowed, tuning_review=review, **common))
       return tuple(rows)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, UnicodeError):
       return (FeatureRow("", "Manual tune", "Unavailable", reason="Saved tuning or controller context is invalid; repair it in Toggles"),)
@@ -119,7 +138,9 @@ class TorqueFeature:
     values = dict(saved.values) if saved is not None else dict.fromkeys(NAMES, 0.)
     values[name] = float(request.value) / 100
     automatic = None if saved is None or saved.automatic is None else tuple(n for n in saved.automatic if n != name)
-    manual = ManualCoordinates(current, tuple((n, values[n]) for n in values), '' if saved is None else saved.compatibility, automatic).validate()
+    cutoffs = () if saved is None else tuple(row for row in saved.accepted_at_ns if row[0] != name)
+    manual = ManualCoordinates(current, tuple((n, values[n]) for n in values),
+                               '' if saved is None else saved.compatibility, automatic, cutoffs).validate()
     return {**profiles, fingerprint: replace(prior, manual_coordinates=manual if any(values.values()) else None)}
 
   def _factor_editable(self, fingerprint: str) -> bool:
@@ -234,8 +255,11 @@ class TorqueFeature:
       value = active if active is not None else supplied
       displayed = str(round(value, 8))
       editable = field != "factor" or self._factor_editable(fingerprint)
+      step = 0.05 if field == "factor" else 0.01
+      if field == "friction" and round(supplied, 8) == 0.005:
+        step = 0.005
       rows.append(FeatureRow(f"torque:{field}:value", "Lat Accel" if field == "factor" else "Friction", displayed, raw,
-                             step=0.05 if field == "factor" else 0.01, minimum=low, maximum=high,
+                             step=step, minimum=low, maximum=high,
                              available=allowed and editable, capability=capability, dependencies=dependencies,
                              default_value="Vehicle/learned", default_key=f"torque:{field}:mode",
                              reason=("Selected controller uses a fixed torque conversion; factor does not change its output" if not editable else
@@ -424,7 +448,7 @@ class TorqueFeature:
           elif part == "value":
             value = float(request.value)
             supplied = basis[0 if field == "factor" else 2]
-            mode = "source" if round(value, 2) == round(supplied, 2) else "custom"
+            mode = "source" if matches_vehicle_value(value, supplied) else "custom"
             profiles = replace_field(profiles, fingerprint, basis, field, mode, value if mode == "custom" else None)
           else:
             return False

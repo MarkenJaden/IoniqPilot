@@ -1,6 +1,10 @@
 import time
 from itertools import product
 
+from opendbc.car.hyundai.values import CAR
+from opendbc.car.structs import CarParams
+from opendbc.car.vin import is_valid_vin
+
 
 NORMAL_BUS_LAYOUT = {(2, 0x110): 32, (2, 0x362): 32, (1, 0x35): 32,
                      (1, 0xEA): 24, (1, 0xA0): 24, (1, 0x1A0): 32,
@@ -18,6 +22,11 @@ HDA1_NORMAL_BUS_LAYOUT = {(0, 0x120): 32, (2, 0x120): 32, (0, 0x35): 32, (0, 0xE
                          (0, 0xA0): 24, (0, 0x1A0): 32, (0, 0x1CF): 8, (0, 0x130): 16}
 
 
+# Sorento HDA I uses LFA and cluster traffic in place of the 0x120 camera layout.
+SORENTO_NORMAL_BUS_LAYOUT = {(2, 0x12A): 16, (2, 0x1E0): 16, (0, 0x100): 32, (0, 0xEA): 24,
+                             (0, 0xA0): 24, (0, 0x1A0): 32, (0, 0x1AA): 16, (0, 0x40): 32}
+
+
 HDA2_NORMAL_BUS_LAYOUT = {(2, 0x50): 16, (2, 0x2A4): 24, (1, 0x35): 32, (1, 0xEA): 24,
                          (1, 0xA0): 24, (1, 0x1A0): 32, (1, 0x1CF): 8, (1, 0x130): 16}
 
@@ -30,6 +39,51 @@ MIXED_CAN_NORMAL_BUS_LAYOUT = {(2, 0x50): 16, (2, 0x2A4): 24, (0, 0x251): 16,
 QUIET_CAMERA_NORMAL_BUS_LAYOUT = {(0, 0xEA): 24, (0, 0xA0): 24, (0, 0x1A0): 32, (0, 0x60): 32,
                                   (0, 0x35): 32, (0, 0x1CF): 8, (0, 0x130): 16,
                                   **{(1, address): 32 for address in range(0x210, 0x220)}}
+
+
+def kona_ev_non_scc_firmware(car_fw):
+  ecu = CarParams.Ecu
+  if any(fw.ecu == ecu.fwdRadar or (fw.address == 0x7D0 and fw.brand == 'hyundai') for fw in car_fw):
+    return False
+  observed = {(fw.ecu.raw, fw.address, bytes(fw.fwVersion)) for fw in car_fw
+              if fw.brand == 'hyundai' and fw.bus == 0 and not fw.subAddress and not fw.logging}
+  return {
+    (ecu.eps, 0x7D4, b'\xf1\x00OS  MDPS C 1.00 1.04 56310K4000\x00 4OEDC104'),
+    (ecu.fwdCamera, 0x7C4, b'\xf1\x00OSE LKAS AT USA LHD 1.00 1.00 95740-K4300 W50'),
+  } <= observed
+
+
+def kona_ev_non_scc_candidate(fingerprint, car_fw):
+  layout = {(0, 0x251): 8, (0, 0x371): 8, (0, 0x386): 8, (0, 0x394): 8, (0, 0x4F1): 4,
+            (0, 0x50C): 8, (0, 0x592): 8, (2, 0x340): 8, (2, 0x38D): 8}
+  if (any(fingerprint.get(bus, {}).get(addr) != length for (bus, addr), length in layout.items()) or
+      any(frames.keys() & {0x329, 0x420, 0x421} for frames in fingerprint.values()) or
+      not kona_ev_non_scc_firmware(car_fw)):
+    return None
+  return CAR.HYUNDAI_KONA_EV_NON_SCC
+
+
+def kona_electric_se_candidate(vin, fingerprint, car_fw):
+  if not is_valid_vin(vin) or vin[:8] != 'KM8K23AG' or vin[9] != 'P':
+    return None
+
+  layout = {(0, 0x251): 8, (0, 0x371): 8, (0, 0x386): 8, (0, 0x394): 8, (0, 0x4F1): 4,
+            (0, 0x592): 8, (1, 0x329): 8, (2, 0x340): 8}
+  if any(fingerprint.get(bus, {}).get(addr) != length for (bus, addr), length in layout.items()):
+    return None
+  if any(frames.keys() & {0x420, 0x421} for frames in fingerprint.values()):
+    return None
+
+  ecu = CarParams.Ecu
+  if any(fw.ecu == ecu.fwdRadar or (fw.address == 0x7D0 and fw.brand == 'hyundai') for fw in car_fw):
+    return None
+  observed_fw = {(fw.ecu.raw, fw.address, bytes(fw.fwVersion)) for fw in car_fw
+                 if fw.brand == 'hyundai' and fw.bus == 0 and not fw.subAddress and not fw.logging}
+  expected_fw = {
+    (ecu.eps, 0x7D4, b'\xf1\x00OSP MDPS C 1.00 1.02 56310K4261\x00 4OEPC102'),
+    (ecu.fwdCamera, 0x7C4, b'\xf1\x00OSP LKA  AT USA LHD 1.00 1.04 99211-J9200 904'),
+  }
+  return CAR.HYUNDAI_KONA_EV_2023_NON_SCC if expected_fw <= observed_fw else None
 
 
 def _canfd_variant_layouts():
@@ -64,7 +118,7 @@ def normal_bus_topology(can_recv, *, clock=time.monotonic):
   hda2_invalid = False
   hda1_observed = {}
   hda1_invalid = False
-  alternate_layouts = (*CANFD_VARIANT_LAYOUTS, MIXED_CAN_NORMAL_BUS_LAYOUT)
+  alternate_layouts = (*CANFD_VARIANT_LAYOUTS, MIXED_CAN_NORMAL_BUS_LAYOUT, SORENTO_NORMAL_BUS_LAYOUT)
   variants_observed = [{} for _ in alternate_layouts]
   variants_invalid = [False for _ in alternate_layouts]
   for _ in range(24):

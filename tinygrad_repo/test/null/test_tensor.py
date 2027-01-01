@@ -30,34 +30,17 @@ class TestInferenceMode(unittest.TestCase):
     assert mm.grad is None
     assert W.grad is None
 
-  def test_no_grad_mode_context_manager(self):
-    x = Tensor(x_init)
-    m = Tensor(m_init)
-    W = Tensor(W_init)
-    def f(x, m, W):
-      tmp = x.mul(m)
-      mm = tmp.matmul(W)
-      out = mm.relu()
-      out = out.sum()
-      #out.backward()
-      assert x.grad is None
-      assert m.grad is None
-      assert tmp.grad is None
-      assert mm.grad is None
-      assert W.grad is None
-    f(x, m, W)
-
 class TestIdxUpcast(unittest.TestCase):
   def _find_op(self, ast: UOp, op: Ops):
     if ast.op is op: return ast
     for src in ast.src:
       if (ret:=self._find_op(src, op)) is not None: return ret
   def _schedule_render(self, a: Tensor):
-    linear, _ = a.linear_with_vars()
+    linear, _ = a.linear_with_externs()
     for si in linear.src:
       ast = si.src[0]
       if ast.op is Ops.SINK:
-        return tuple(linearize(full_rewrite_to_sink(ast, Device[si.src[1].buffer.device].renderer)))
+        return tuple(linearize(full_rewrite_to_sink(ast, Device[si.src[1].device].renderer)))
 
   def _assert(self, dtype: DType, a: Tensor):
     uops = self._schedule_render(a)
@@ -142,6 +125,43 @@ class TestTensorUnique(unittest.TestCase):
     Tensor.realize(b,c)
     self.assertIs(b.uop.buffer, c.uop.buffer)
 
+class TestRandomness(unittest.TestCase):
+  def test_rand_like_zero_shape(self):
+    empty = Tensor.empty(0, 20)
+    rand = Tensor.rand_like(empty)
+    assert rand.shape == empty.shape
+    assert rand.dtype == empty.dtype
+    assert rand.device == empty.device
+
+  def test_rand_like_dtype(self):
+    empty = Tensor.empty((80, 44), dtype=dtypes.float16)
+    rand = Tensor.rand_like(empty)
+    assert rand.shape == empty.shape
+    assert rand.dtype == empty.dtype
+    assert rand.device == empty.device
+
+    empty = Tensor.empty((80, 44))
+    rand = Tensor.rand_like(empty, dtype=dtypes.float16)
+    assert rand.shape == empty.shape
+    assert rand.dtype == dtypes.float16
+    assert rand.device == empty.device
+
+  def test_randn_like_dtype(self):
+    empty = Tensor.empty((80, 44), dtype=dtypes.float16)
+    rand = Tensor.randn_like(empty)
+    assert rand.shape == empty.shape
+    assert rand.dtype == empty.dtype
+    assert rand.device == empty.device
+
+    empty = Tensor.empty((80, 44))
+    rand = Tensor.randn_like(empty, dtype=dtypes.float16)
+    assert rand.shape == empty.shape
+    assert rand.dtype == dtypes.float16
+    assert rand.device == empty.device
+
+  def test_randn_device(self):
+    self.assertEqual(Tensor.randn(3,3,device="NULL").device, "NULL")
+
 class TestRand(unittest.TestCase):
   def test_rand_large_tensor(self):
     # large tensor rand (num > uint32.max) should not crash in frontend
@@ -166,6 +186,9 @@ class TestTensorConstLike(unittest.TestCase):
     out = t+c
     self.assertEqual(out.device, t.device)
     self.assertEqual(out.uop.axis, 0)
+
+  def test_const_from_instance(self):
+    self.assertIs(Tensor.ones(3).const(4).uop, Tensor.const(4).uop)
 
   def test_full_like_device_on_multi_raises(self):
     t = Tensor.ones(8, 4).shard(("NULL:0", "NULL:1"), axis=0)
@@ -238,23 +261,6 @@ class TestTinygrad(unittest.TestCase):
     b = Tensor.zeros_like(a, dtype=dtypes.int8)
     assert a.dtype == dtypes.default_int and b.dtype == dtypes.int8, "a.dtype should be int and b.dtype should be char"
     assert a.shape == b.shape, f"shape mismatch {a.shape} != {b.shape}"
-
-  def test_ones_like_has_same_dtype_and_shape(self):
-    for datatype in [dtypes.float16, dtypes.float32, dtypes.int8, dtypes.int32, dtypes.int64, dtypes.uint8]:
-      a = Tensor([1, 2, 3], dtype=datatype)
-      b = Tensor.ones_like(a)
-      assert a.dtype == b.dtype, f"dtype mismatch {a.dtype=} != {b.dtype}"
-      assert a.shape == b.shape, f"shape mismatch {a.shape} != {b.shape}"
-
-    a = Tensor([1, 2, 3])
-    b = Tensor.ones_like(a, dtype=dtypes.int8)
-    assert a.dtype == dtypes.default_int and b.dtype == dtypes.int8, "a.dtype should be int and b.dtype should be char"
-    assert a.shape == b.shape, f"shape mismatch {a.shape} != {b.shape}"
-
-  def test_rand_like_device(self):
-    a = Tensor.ones(3, 3, device="NULL")
-    b = Tensor.rand_like(a)
-    self.assertEqual(b.device, a.device)
 
   def test_ndim(self):
     assert Tensor(1).ndim == 0

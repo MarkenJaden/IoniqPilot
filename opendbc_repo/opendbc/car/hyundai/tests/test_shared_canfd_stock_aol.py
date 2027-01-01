@@ -4,7 +4,8 @@ from unittest.mock import patch
 
 import pytest
 from opendbc.car import gen_empty_fingerprint, structs
-from opendbc.car.hyundai.canfd_stock_aol import qualified, STOCK_AOL_WORDS
+from opendbc.car.hyundai.canfd_stock_aol import qualified, stock_slc_eligible, stock_slc_selected, STOCK_AOL_WORDS
+from opendbc.car.hyundai.canfd_owner import STOCK_SLC_MARKER
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from openpilot.starpilot.car.hyundai.aol import policy_for, native_accepts_cp
@@ -60,12 +61,20 @@ def test_stock_hda1_factory_fuel_and_button_source(identity, fuel, alternate):
     fp[0][0xFA] = 8
   cp = CarInterface.get_params(identity, fp, [], False, False, False)
   assert qualified(cp)
+  slc_supported = not alternate and identity != CAR.HYUNDAI_SONATA_2024
+  assert stock_slc_eligible(cp) == slc_supported
+  assert not stock_slc_selected(cp)
   raw = int(cp.safetyConfigs[0].safetyParam)
   assert raw & 3 == fuel
   assert bool(cp.flags & HyundaiFlags.CANFD_ALT_BUTTONS) == alternate
   cp.safetyConfigs[0].safetyParam = raw | 0x800
   assert qualified(cp, marked_only=True)
   assert native_accepts_cp(cp, cp.safetyConfigs[0].safetyModel.raw, raw | 0x800)
+  cp.safetyConfigs[0].safetyParam |= STOCK_SLC_MARKER
+  assert stock_slc_selected(cp) == slc_supported
+  if slc_supported:
+    assert qualified(cp, marked_only=True)
+    assert native_accepts_cp(cp, cp.safetyConfigs[0].safetyModel.raw, int(cp.safetyConfigs[0].safetyParam))
 
 
 def test_static_angle_identity_cannot_alias_torque_admission():
@@ -178,3 +187,25 @@ def test_existing_stock_startup_profiles_update_without_duplicate_units_source(i
       frames.append(packer.make_can_msg(name, bus, values))
     state = ci.update([(1_000_000_000 + tick * 10_000_000, frames)])
   assert state.canValid and not state.canTimeout
+
+
+def test_sorento_mes_stock_aol():
+  from opendbc.car.hyundai.fingerprints import SORENTO_MES_CAMERA_FW
+  C = structs.CarParams
+  fp = gen_empty_fingerprint()
+  fp[1].update({0x100: 32, 0x1AA: 16, 0x1A0: 32, 0x130: 16})
+  fp[2].update({0x110: 32, 0x362: 32})
+  fw = [C.CarFw(ecu=C.Ecu.fwdCamera, fwVersion=SORENTO_MES_CAMERA_FW, address=0x7c4, brand="hyundai"),
+        C.CarFw(ecu=C.Ecu.adas, address=0x730, bus=1)]
+  cp = CarInterface.get_params(CAR.KIA_SORENTO_2024, fp, fw, True, False, False)
+  assert cp.pcmCruise and not cp.openpilotLongitudinalControl and not cp.alphaLongitudinalAvailable
+  assert cp.safetyConfigs[0].safetyParam == 0xB0 and qualified(cp) and not qualified(cp, marked_only=True)
+  policy = policy_for(cp)
+  assert policy.runtime_supported and policy.explicit_latch and policy.safety_param_addition == 0x800
+  cp.safetyConfigs[0].safetyParam |= policy.safety_param_addition
+  assert native_accepts_cp(cp, cp.safetyConfigs[0].safetyModel.raw, 0x8B0)
+  assert qualified(cp, marked_only=True) and not stock_slc_eligible(cp)
+  cp.carFingerprint = CAR.KIA_CARNIVAL_2025
+  assert not qualified(cp)
+  fp[1][0x1CF] = 8
+  assert not qualified(CarInterface.get_params(CAR.KIA_SORENTO_2024, fp, fw, False, False, False))

@@ -122,12 +122,52 @@ def test_screen_off_clears_stale_timing_without_render_or_warning(frame, monkeyp
   warning.assert_not_called()
 
 
+def test_screen_off_polls_at_a_low_rate(frame, monkeypatch):
+  app, _, _, _ = frame
+  app._should_render = False
+  sleeps = []
+  monkeypatch.setattr(application.time, "sleep", sleeps.append)
+  assert next(app.render()) == (False, 0.0, 0.0)
+  assert sleeps == [1 / application.SCREEN_OFF_FPS]
+
+
 def test_timing_warning_retains_existing_rate_limit(frame):
   app, _, _, warning = frame
   app.frame_timing = application.FrameTiming(1, 2, 3, 4, 5, 6)
   app._monitor_fps()
   app._monitor_fps()
   warning.assert_called_once()
+
+
+def test_fps_monitor_accepts_the_paced_rate(frame):
+  app, _, _, warning = frame
+  app.set_paced_fps(10)
+  app._monitor_fps()
+  warning.assert_not_called()
+  app.set_paced_fps(None)
+  app._monitor_fps()
+  warning.assert_called_once_with("FPS dropped below 60: 10")
+
+
+def test_ui_pacing_uses_the_current_alert_and_touch(frame, monkeypatch):
+  from openpilot.selfdrive.ui import ui
+
+  app, _, _, _ = frame
+  alerts = ui.log.SelfdriveState.AlertSize
+  state = SimpleNamespace(started=True, sm={"selfdriveState": SimpleNamespace(alertSize=alerts.none)})
+
+  def update():
+    state.sm["selfdriveState"].alertSize = alerts.full
+
+  state.update = update
+  monkeypatch.setattr(ui, "refresh_local_timezone", Mock())
+  monkeypatch.setattr(ui, "gui_app", app)
+  monkeypatch.setattr(ui, "ui_state", state)
+  monkeypatch.setattr(ui, "device", SimpleNamespace(awake=True))
+  app._mouse.get_events.return_value = [SimpleNamespace(slot=0)]
+  pacing = Mock()
+  assert next(app.render(before_frame=lambda: ui.update_frame(pacing=pacing)))[0]
+  pacing.wait.assert_called_once_with(onroad=True, alert=True, touched=True)
 
 
 def test_fps_debug_enables_phase_diagnostics_without_restarting(frame, monkeypatch):
@@ -153,26 +193,54 @@ def test_before_frame_runs_outside_drawing_even_asleep(frame, monkeypatch, awake
     next(loop)
 
 
+def test_ignition_wake_reveals_new_frame_only_after_present(frame, monkeypatch):
+  from openpilot.selfdrive.ui import ui_state as display
+
+  app, _, _, _ = frame
+  device = display.Device()
+  events = []
+  monkeypatch.setattr(display, "gui_app", app)
+  monkeypatch.setattr(display.HARDWARE, "set_display_power", lambda on: events.append(("power", on)))
+  monkeypatch.setattr(application.rl, "end_drawing", lambda: events.append("present"))
+  app._nav_stack[0].render.side_effect = lambda _: events.append("draw")
+  device._set_awake(False)
+  assert events == [("power", False)]
+  events.clear()
+  loop = app.render(before_frame=lambda: device._set_awake(True, after_frame=True), after_present=device.finish_display_wake)
+  assert next(loop)[0]
+  assert events == ["draw"]
+  with pytest.raises(StopIteration):
+    next(loop)
+  assert events == ["draw", "present", ("power", True)]
+
+
 @pytest.mark.parametrize("awake", [True, False])
 def test_ui_poll_precedes_every_frame_including_wake(frame, monkeypatch, awake):
   from openpilot.selfdrive.ui import ui
   app, _, _, _ = frame
   app._should_render = awake
   events = []
+  monkeypatch.setattr(ui, "refresh_local_timezone", Mock())
   monkeypatch.setattr(application.time, "sleep", lambda _: None)
   monkeypatch.setattr(ui, "gui_app", app)
-  monkeypatch.setattr(ui, "ui_state", SimpleNamespace(update=lambda: events.append("messages")))
+  monkeypatch.setattr(ui, "ui_state", SimpleNamespace(update=lambda: events.append("messages"), ignition=True))
   monkeypatch.setattr(ui, "device", SimpleNamespace(awake=awake))
   controllers = SimpleNamespace(poll=lambda: events.append("controls"))
   preview = SimpleNamespace(poll=lambda: events.append("preview"))
   star = SimpleNamespace(_poll_projection_bookmark=lambda now: events.append("bookmark"),
                          _poll_projection_slc=lambda now: events.append("slc"),
-                         _poll_wheel=lambda now: events.append("wheel"))
+                         _poll_wheel=lambda now: events.append("wheel"),
+                         _poll_detector=lambda: events.append("detector"))
   app._nav_stack_ticks = [lambda: events.append("transition")]
   app._nav_stack[0].render.side_effect = lambda _: events.append("draw")
-  loop = app.render(before_frame=lambda: ui.update_frame(preview, controllers, star))
+
+  def home_ignition(ignition):
+    assert ignition is True
+    events.append("home ignition")
+
+  loop = app.render(before_frame=lambda: ui.update_frame(preview, controllers, star, home_ignition=home_ignition))
   assert next(loop)[0] is awake
-  assert events == ["messages", "bookmark", "slc"] + ([] if awake else ["wheel"]) + ["controls", "preview"] + (
+  assert events == ["messages", "home ignition", "bookmark", "slc"] + ([] if awake else ["wheel"]) + ["detector", "controls", "preview"] + (
     ["transition", "draw"] if awake else [])
   with pytest.raises(StopIteration):
     next(loop)
@@ -189,6 +257,7 @@ def test_projection_bookmark_is_saved_once_without_rendering_starpilot(frame, mo
 
   app, _, _, _ = frame
   app._should_render = awake
+  monkeypatch.setattr(ui, "refresh_local_timezone", Mock())
   monkeypatch.setattr(application.time, "sleep", lambda _: None)
   monkeypatch.setattr(application.rl, "window_should_close", Mock(side_effect=[False, False, True]))
   monkeypatch.setattr(ui, "gui_app", app)
@@ -210,7 +279,8 @@ def test_projection_bookmark_is_saved_once_without_rendering_starpilot(frame, mo
     path = Path(directory) / 'bookmark.sock'
     receiver, sender = BookmarkReceiver(path), BookmarkSender(path)
     publish = Mock()
-    star = SimpleNamespace(_projection_bookmarks=receiver, _publish_bookmark=publish, _poll_projection_slc=Mock(), _poll_wheel=Mock())
+    star = SimpleNamespace(_projection_bookmarks=receiver, _publish_bookmark=publish, _poll_projection_slc=Mock(), _poll_wheel=Mock(),
+                           _poll_detector=Mock())
     star._poll_projection_bookmark = lambda now: namespace['_poll_projection_bookmark'](star, now)
     loop = app.render(before_frame=lambda: ui.update_frame(star=star))
     try:

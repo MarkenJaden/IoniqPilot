@@ -4,11 +4,13 @@ from opendbc.car.byd.values import CAR as BYD
 from opendbc.car.chrysler.values import CAR as CHRYSLER
 from opendbc.car.ford.values import CAR as FORD
 from opendbc.car.gm.values import CAR as GM
+from opendbc.car.gwm.values import CAR as GWM
 from opendbc.car.honda.values import CAR as HONDA
 from opendbc.car.hyundai.values import CAR as HYUNDAI
 from opendbc.car.mazda.values import CAR as MAZDA
 from opendbc.car.mock.values import CAR as MOCK
 from opendbc.car.nissan.values import CAR as NISSAN
+from opendbc.car.leapmotor.values import CAR as LEAPMOTOR
 from opendbc.car.psa.values import CAR as PSA
 from opendbc.car.rivian.values import CAR as RIVIAN
 from opendbc.car.mg.values import CAR as MG
@@ -18,7 +20,8 @@ from opendbc.car.toyota.values import CAR as TOYOTA
 from opendbc.car.volvo.values import CAR as VOLVO
 from opendbc.car.volkswagen.values import CAR as VOLKSWAGEN
 
-Platform = BODY | BYD | CHRYSLER | FORD | GM | HONDA | HYUNDAI | MAZDA | MOCK | MG | NISSAN | PSA | RIVIAN | SUBARU | TESLA | TOYOTA | VOLVO | VOLKSWAGEN
+Platform = (BODY | BYD | CHRYSLER | FORD | GM | GWM | HONDA | HYUNDAI | LEAPMOTOR | MAZDA | MOCK | MG | NISSAN | PSA | RIVIAN | SUBARU | TESLA |
+            TOYOTA | VOLVO | VOLKSWAGEN)
 BRANDS = get_args(Platform)
 
 PLATFORMS: dict[str, Platform] = {str(platform): platform for brand in BRANDS for platform in brand}

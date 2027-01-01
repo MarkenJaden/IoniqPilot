@@ -16,6 +16,7 @@ import time
 
 from openpilot.starpilot.galaxy.drive_history import DriveHistory, MAX_ROOT_ENTRIES, MAX_STATS_SEGMENTS_PER_ROUTE
 from openpilot.starpilot.galaxy.drive_analysis import ANALYSIS_VERSION, recording_inventory
+from openpilot.starpilot.galaxy.live_drives import FILE_NAME as LIVE_FILE_NAME, merge as merge_live, read_live
 from openpilot.starpilot.storage import galaxy_storage_root
 
 SOURCE_LIMITATIONS = frozenset({'Route has no observed duration', 'End of route was not recorded',
@@ -60,7 +61,7 @@ def _valid_record(value: object) -> bool:
   for key in ('distanceMeters', 'durationSeconds', 'engagedSeconds', 'aolSeconds'):
     if value.get(key) is not None and _finite(value[key]) is None:
       return False
-  for key in ('distractedMoments', 'unresponsiveMoments'):
+  for key in ('distractedMoments', 'unresponsiveMoments', 'takeovers'):
     if value.get(key) is not None and (type(value[key]) is not int or value[key] < 0):
       return False
   if value.get('model') is not None and (type(value['model']) is not str or len(value['model']) > 120):
@@ -149,6 +150,8 @@ def _personal_records(drives: list[dict], zone: tzinfo) -> list[dict]:
     weekly[day - timedelta(days=day.weekday())] += drive['distanceMeters']
     if drive.get('distractedMoments') == 0:
       undistracted.append(drive)
+    if drive.get('unresponsiveMoments') is None:
+      continue  # Unknown attention neither extends nor ends the streak.
     clean = drive.get('unresponsiveMoments') == 0
     if clean:
       clean_streak += 1
@@ -203,6 +206,8 @@ class DriveStatsOwner:
     self._scheduler: threading.Thread | None = None
     self._next_scan = 0.0
     self._records: dict[str, dict] = {}
+    self._last_files = None
+    self._last_summary = None
     self._failures: dict[str, dict] = {}
     self._scan_incomplete = False
     self._scanned = False
@@ -210,6 +215,7 @@ class DriveStatsOwner:
     self._corrupt = False
     self._pending = 0
     self._cursor = 0
+    self._inventory_cursor = 0
     self._legacy_imported = False
     self._legacy_totals = {}
     self._load()
@@ -320,6 +326,7 @@ class DriveStatsOwner:
       return
 
   def _save(self):
+    self._last_files = None
     self.store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload: dict[str, object] = {'schemaVersion': SCHEMA_VERSION, 'routes': self._records,
                'scanned': self._scanned, 'scanIncomplete': self._scan_incomplete, 'truncated': self._truncated,
@@ -379,8 +386,17 @@ class DriveStatsOwner:
         self._pending = 0
         route_ids = {route.get('routeId') for route in routes if isinstance(route, dict) and type(route.get('routeId')) is str}
         self._failures = {key: value for key, value in self._failures.items() if key in route_ids}
+      def scan_order(route):
+        route_id = route.get('routeId', '') if isinstance(route, dict) else ''
+        token = route_id.rsplit('|', 1)[-1] if isinstance(route_id, str) else ''
+        return token[8:10] == '--', token
+
+      ordered = sorted(routes, key=scan_order, reverse=True)
+      start = self._inventory_cursor % len(ordered) if ordered else 0
+      end = min(start + MAX_SCAN_ROUTES, len(ordered))
+      self._inventory_cursor = end if end < len(ordered) else 0
       candidates = []
-      for route in routes[:MAX_SCAN_ROUTES]:
+      for route in ordered[start:end]:
         if not self._allowed():
           break
         route_id = route.get('routeId')
@@ -451,7 +467,7 @@ class DriveStatsOwner:
             break  # A drive starting or shutdown is not an unreadable recording.
           record = {key: result.get(key) for key in ('routeId', 'startTime', 'endTime', 'distanceMeters',
                     'durationSeconds', 'engagedSeconds', 'engagedPercent', 'aolSeconds', 'aolPercent', 'model',
-                    'distractedMoments', 'unresponsiveMoments', 'complete', 'reason', 'segmentCount')}
+                    'distractedMoments', 'unresponsiveMoments', 'takeovers', 'complete', 'reason', 'segmentCount')}
           record['partial'] = result.get('partial', False)
           record['ignored'] = bool(existing and existing.get('ignored'))
           record['analysisVersion'] = result.get('analysisVersion', ANALYSIS_VERSION)
@@ -561,6 +577,27 @@ class DriveStatsOwner:
       return {identifier: self._records[identifier]['startTime'] for identifier in route_ids
               if identifier in self._records and self._records[identifier].get('startTime') is not None}
 
+  def last_drive(self) -> dict:
+    with self._lock:
+      # Home polls frequently. Recompute only when a recording or an atomic checkpoint changes.
+      path = self.store.with_name(LIVE_FILE_NAME)
+      files = []
+      for source in (path, path.with_suffix('.pending')):
+        try:
+          info = source.stat()
+          files.append((info.st_ino, info.st_mtime_ns))
+        except OSError:
+          files.append(None)
+      if files != self._last_files:
+        drives = (r for r in self._merged().values() if _has_stats(r) and not r['ignored'])
+        last = max(drives, key=lambda r: (r.get('startTime') or 0, r['routeId']), default=None)
+        self._last_summary = None if last is None else {k: v for k, v in last.items() if k not in ('sourceSignature', 'sourceManifest')}
+        self._last_files = files
+      return {'lastDrive': self._last_summary.copy() if self._last_summary else None}
+
+  def _merged(self) -> dict[str, dict]:
+    return merge_live(self._records, read_live(self.store.with_name(LIVE_FILE_NAME)))
+
   def diagnostics(self) -> dict:
     """Existing worker/cache state only; no routes, locations or new instrumentation."""
     with self._lock:
@@ -598,13 +635,21 @@ class DriveStatsOwner:
     day = now.date()
     monday = day - timedelta(days=day.weekday())
     dates = [(monday + timedelta(days=n)).isoformat() for n in range(7)]
-    complete = [r for r in self._records.values() if _has_stats(r) and not r['ignored']]
-    complete.sort(key=lambda r: (r.get('startTime') or 0, r['routeId']), reverse=True)
-    recent = sorted(self._records.values(), key=lambda r: (r.get('startTime') or 0, r['routeId']), reverse=True)
-    week = [r for r in complete if datetime.fromtimestamp(r['startTime'], zone).date().isoformat() in dates]
+    merged = self._merged()
+    recent = sorted(merged.values(), key=lambda r: (r.get('startTime') or 0, r['routeId']), reverse=True)
+    complete = [r for r in recent if _has_stats(r) and not r['ignored']]
+    week = []
+    past_seven_days = []
     daily = defaultdict(float)
-    for record in week:
-      daily[datetime.fromtimestamp(record['startTime'], zone).date().isoformat()] += record['distanceMeters']
+    sunday = monday + timedelta(days=6)
+    rolling_start = day - timedelta(days=6) if complete else day
+    for record in complete:
+      record_day = datetime.fromtimestamp(record['startTime'], zone).date()
+      if monday <= record_day <= sunday:
+        week.append(record)
+        daily[record_day.isoformat()] += record['distanceMeters']
+      if rolling_start <= record_day <= day:
+        past_seven_days.append(record)
     def sums(drives):
       return {'distanceMeters': sum(r['distanceMeters'] for r in drives),
               'durationSeconds': sum(r['durationSeconds'] for r in drives),
@@ -620,8 +665,7 @@ class DriveStatsOwner:
     totals = sums(complete)
     for key, value in self._legacy_totals.items():
       totals[key] += value
-    past_week = sums([r for r in complete if day - timedelta(days=6) <=
-                      datetime.fromtimestamp(r['startTime'], zone).date() <= day])
+    past_week = sums(past_seven_days)
     totals.update(aol_sums(complete))
     week_totals = sums(week)
     week_result = {'days': [{'date': date, 'distanceMeters': daily[date]} for date in dates],
@@ -647,7 +691,7 @@ class DriveStatsOwner:
                for f in self._failures.values()) else 'failed' if self._failures else 'ready')
     def public(record):
       return {key: value for key, value in record.items() if key not in ('sourceSignature', 'sourceManifest')}
-    included_recent = [record for record in recent if not record['ignored']]
+    last_drive = next((record for record in recent if not record['ignored']), None)
     return {'schemaVersion': SCHEMA_VERSION, 'isMetric': is_metric,
             'analysis': {'running': running, 'pending': pending, 'state': state,
                          'failed': len(self._failures),
@@ -658,14 +702,14 @@ class DriveStatsOwner:
                                                        self.clock() - f['firstAt'] >= MAX_RETRY_AGE_SECONDS}
                                       for key, f in self._failures.items()],
                          'scanIncomplete': self._scan_incomplete},
-            'totals': totals, 'pastWeek': past_week, 'week': week_result, 'lastDrive': public(included_recent[0]) if included_recent else None,
+            'totals': totals, 'pastWeek': past_week, 'week': week_result, 'lastDrive': public(last_drive) if last_drive is not None else None,
             'recentDrives': [public(r) for r in recent[:RECENT_LIMIT]], 'records': records, 'models': models,
             'coverage': {'scope': 'analyzedLocalRoutes', 'timezone': timezone, 'partialHistory': True,
                          'scanIncomplete': self._scan_incomplete, 'scanned': self._scanned,
-                         'cachedRoutes': len(self._records), 'completeRoutes': sum(r['complete'] for r in self._records.values()),
-                         'incompleteRoutes': sum(not r['complete'] for r in self._records.values()),
-                         'partialRoutes': sum(r.get('partial') is True and not r['ignored'] for r in self._records.values()),
-                         'ignoredRoutes': sum(r['ignored'] for r in self._records.values()),
+                         'cachedRoutes': len(merged), 'completeRoutes': sum(r['complete'] for r in merged.values()),
+                         'incompleteRoutes': sum(not r['complete'] for r in merged.values()),
+                         'partialRoutes': sum(r.get('partial') is True and not r['ignored'] for r in merged.values()),
+                         'ignoredRoutes': sum(r['ignored'] for r in merged.values()),
                          'truncated': self._truncated, 'cacheCorrupt': self._corrupt}}
 
   def ignore(self, route_id: str, ignored: bool, authorized: Callable[[], bool]) -> dict:
@@ -675,6 +719,8 @@ class DriveStatsOwner:
       raise ValueError('Invalid route selection')
     with self._lock:
       record = self._records.get(route_id)
+      if record is None and route_id in (merged := self._merged()):
+        record = self._records[route_id] = merged[route_id]
       if record is None:
         raise ValueError('Unknown route')
       if record['ignored'] != ignored:

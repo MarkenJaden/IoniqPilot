@@ -39,22 +39,22 @@ static void tesla_hw1_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == 0x370U) {
       int angle = ((msg->data[4] & 0x3FU) << 8) | msg->data[5];
       angle -= 8192;
-      update_sample(&angle_meas, angle);
+      update_sample(&safety.angle_meas, angle);
       const int hands = msg->data[4] >> 6;
       const int status = msg->data[6] >> 5;
       const int error = msg->data[2] >> 4;
-      steering_disengage = (hands >= 3) || ((status == 0) && (error == 9));
+      safety.steering_disengage = (hands >= 3) || ((status == 0) && (error == 9));
     }
     if (msg->addr == 0x155U) {
       UPDATE_VEHICLE_SPEED(((msg->data[6] | (msg->data[5] << 8)) * 0.01F) * KPH_TO_MS);
     }
-    if (msg->addr == 0x108U) { gas_pressed = msg->data[6] != 0U; }
-    if (msg->addr == 0x20aU) { brake_pressed = ((msg->data[0] & 0x0CU) >> 2) != 1U; }
+    if (msg->addr == 0x108U) { safety.gas_pressed = msg->data[6] != 0U; }
+    if (msg->addr == 0x20aU) { safety.brake_pressed = ((msg->data[0] & 0x0CU) >> 2) != 1U; }
     if (msg->addr == 0x368U) {
       const int state = (msg->data[1] >> 4) & 0x0FU;
       const bool engaged = (state == 2) || (state == 3) || (state == 4) || (state == 6) || (state == 7);
-      vehicle_moving = state != 3;
-      acc_main_on = (state == 1) || engaged;
+      safety.vehicle_moving = state != 3;
+      safety.acc_main_on = (state == 1) || engaged;
       pcm_cruise_check(engaged);
     }
   }
@@ -62,11 +62,32 @@ static void tesla_hw1_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == 0x2b9U) { tesla_hw1_stock_aeb = (msg->data[2] & 0x03U) == 1U; }
     if (msg->addr == 0x488U) {
       const bool stock_now = (msg->data[2] >> 6) == 2U;
-      if (stock_now && !tesla_hw1_stock_lkas_prev && !controls_allowed) { tesla_hw1_stock_lkas = true; }
+      if (stock_now && !tesla_hw1_stock_lkas_prev && !safety.controls_allowed) { tesla_hw1_stock_lkas = true; }
       if (!stock_now) { tesla_hw1_stock_lkas = false; }
       tesla_hw1_stock_lkas_prev = stock_now;
     }
   }
+}
+
+static bool tesla_legacy_long_violation(const CANPacket_t *msg, const LongitudinalLimits limits) {
+  const int maximum = ((msg->data[6] & 0x1FU) << 4) | (msg->data[5] >> 4);
+  const int minimum = ((msg->data[5] & 0x0FU) << 5) | (msg->data[4] >> 3);
+  const int state = msg->data[1] >> 4;
+  const int jerk_min = ((msg->data[3] & 0x07U) << 6) | (msg->data[2] >> 2);
+  const int jerk_max = ((msg->data[4] & 0x07U) << 5) | (msg->data[3] >> 3);
+  bool violation = (state != 4) && (state != 13);
+  violation |= (jerk_min < 344) || (jerk_min > 508) || (jerk_max > 83);
+  violation |= (msg->data[2] & 0x03U) != 0U;
+  violation |= tesla_hw1_stock_aeb;
+  if (tesla_hw1_long && (state != 13)) {
+    violation |= (maximum < limits.inactive_accel) && (minimum < limits.inactive_accel);
+    violation |= longitudinal_accel_checks(maximum, limits);
+    violation |= longitudinal_accel_checks(minimum, limits);
+  } else {
+    violation |= state != 13;
+    violation |= (maximum != limits.inactive_accel) || (minimum != limits.inactive_accel);
+  }
+  return violation;
 }
 
 static bool tesla_hw1_tx_hook(const CANPacket_t *msg) {
@@ -84,23 +105,7 @@ static bool tesla_hw1_tx_hook(const CANPacket_t *msg) {
     violation |= steer_angle_cmd_checks_vm(angle, type == 1, ANGLE_LIMITS, VM);
   }
   if (msg->addr == 0x2b9U) {
-    const int maximum = ((msg->data[6] & 0x1FU) << 4) | (msg->data[5] >> 4);
-    const int minimum = ((msg->data[5] & 0x0FU) << 5) | (msg->data[4] >> 3);
-    const int state = msg->data[1] >> 4;
-    const int jerk_min = ((msg->data[3] & 0x07U) << 6) | (msg->data[2] >> 2);
-    const int jerk_max = ((msg->data[4] & 0x07U) << 5) | (msg->data[3] >> 3);
-    violation |= (state != 4) && (state != 13);
-    violation |= (jerk_min < 344) || (jerk_min > 508) || (jerk_max > 83);
-    violation |= (msg->data[2] & 0x03U) != 0U;
-    violation |= tesla_hw1_stock_aeb;
-    if (tesla_hw1_long && (state != 13)) {
-      violation |= (maximum < LONG_LIMITS.inactive_accel) && (minimum < LONG_LIMITS.inactive_accel);
-      violation |= longitudinal_accel_checks(maximum, LONG_LIMITS);
-      violation |= longitudinal_accel_checks(minimum, LONG_LIMITS);
-    } else {
-      violation |= state != 13;
-      violation |= (maximum != LONG_LIMITS.inactive_accel) || (minimum != LONG_LIMITS.inactive_accel);
-    }
+    violation |= tesla_legacy_long_violation(msg, LONG_LIMITS);
   }
   return !violation;
 }

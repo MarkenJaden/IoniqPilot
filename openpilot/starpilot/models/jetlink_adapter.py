@@ -17,8 +17,11 @@ AOL_AXES = ("desiredLateral", "desiredLongitudinal", "lateralActive", "longitudi
 # how long after AOL's reader is built an intent not yet heard counts as armed: its first polls run before the
 # subscription connects, though card publishes the intent at 100 Hz
 AOL_GRACE_S = 1.
-# CatalogModelState's per-frame camera input, not history
+# how long the early warp's camera clients may take to connect; without them each frame is warped as modeld brings it
+CAMERA_CONNECT_S = 5.
+# CatalogModelState's per-frame camera input, and the input the runner sets once and modeld never sends: not history
 FRAME_INPUTS = ("mapped_gpu_image",)
+CONSTANT_INPUTS = ("behavior_cond",)
 
 
 def supported_device(device_type=None) -> bool:
@@ -56,7 +59,7 @@ def _adapter_class():
     # sizes it, jetlink writes a newer choice made in its app into it, and with none runs the app's choice or its
     # default model
     KEYS = Keys(link="JetlinkMode", offroad="IsOffroad", progress="JetlinkProgress", spec="JetlinkSpec",
-                big_model="JetlinkModel", charge_phone="JetlinkChargePhone")
+                big_model="JetlinkModel", charge_phone="JetlinkChargePhone", fetch="JetlinkFetch")
     IN_CONTROL_SERVICES = ("carControl", "selfdriveState")
     _aol = None
     _aol_since = 0.
@@ -64,6 +67,19 @@ def _adapter_class():
     def model_root(self):
       from openpilot.starpilot.models.manager import ROOT
       return ROOT
+
+    def _unregistered(self, key) -> bool:
+      # A prebuilt params library not yet regenerated lacks JetlinkFetch: the comma's download of a model then runs
+      # unseen, instead of logging a failed write at every percent. The guard can go once the library knows the key.
+      return key == self.KEYS.fetch and key.encode() not in self._params().all_keys()
+
+    def put(self, key, value, *, block=False):
+      if not self._unregistered(key):
+        super().put(key, value, block=block)
+
+    def remove(self, key):
+      if not self._unregistered(key):
+        super().remove(key)
 
     def engaged(self, sm) -> bool:
       # openpilot, or aol_in_control(); Stock.in_control() answers True if this raises. AOL's reader is built and
@@ -98,17 +114,44 @@ def _adapter_class():
                        small.camera_warp_descriptor.output_shape, warp.output.nbytes, warp.sending)
       return warp
 
+    def camera_clients(self):
+      # The cameras as modeld pairs them, for Jetlink to warp and send each frame before camerad publishes it. Only
+      # with a warp of the link's own (model_warp's None): off legacy9d it shares the small model's JIT, and a
+      # hand-back can run that model while an early frame is still in it.
+      from openpilot.starpilot.models.runtime_bridge.runtime import selected_legacy
+      if not selected_legacy():
+        return None
+      from msgq.visionipc import VisionIpcClient
+      from openpilot.cereal.visionipc import VisionStreamType
+      available = VisionIpcClient.available_streams("camerad", False)
+      if not available:
+        return None
+      streams = [VisionStreamType.VISION_STREAM_WIDE_ROAD]
+      if VisionStreamType.VISION_STREAM_NARROW_ROAD in available:
+        streams.insert(0, VisionStreamType.VISION_STREAM_NARROW_ROAD)
+      clients = [VisionIpcClient("camerad", stream, True) for stream in streams]
+      deadline = time.monotonic() + CAMERA_CONNECT_S
+      for client in clients:
+        while not client.connect(False):
+          if time.monotonic() > deadline:
+            return None
+          time.sleep(0.05)
+      return clients[0], clients[-1]
+
     def small_reset(self, small):
-      # CatalogModelState's history zeroed in place: GPU queues, numpy inputs (prev_feat, packed inputs) and
-      # the desire edge. Never _reset_state(), which makes tensors the run JIT was not captured with
+      # Clear history in place so the captured model keeps the same GPU buffers.
+      from openpilot.starpilot.models.chronos import ChronosModelState
       from openpilot.starpilot.models.runner import CatalogModelState
       if not isinstance(small, CatalogModelState):
         return None
       from tinygrad import Device
       import numpy as np
 
-      queues = [q for name, q in small.input_queues.items() if q.device != "NPY" and name not in FRAME_INPUTS]
-      buffers = [q.uop.base.buffer for q in queues]
+      chronos = isinstance(small, ChronosModelState)
+      if chronos:
+        buffers = [tensor._buffer() for tensor in small.state.values()]
+      else:
+        buffers = [q.uop.base.buffer for name, q in small.input_queues.items() if q.device != "NPY" and name not in FRAME_INPUTS]
       views = []
       for buffer in buffers:
         if not buffer.is_allocated() or not hasattr(buffer.get_storage().host, "mv"):
@@ -117,8 +160,8 @@ def _adapter_class():
         if view.readonly or view.nbytes != buffer.nbytes:
           raise ValueError("Small model history mapping is not writable or complete")
         views.append(np.frombuffer(view, dtype=np.uint8))
-      devices = tuple(Device[name] for name in dict.fromkeys(q.device for q in queues))
-      arrays = tuple(small.npy.values())
+      devices = tuple(Device[name] for name in dict.fromkeys(buffer.device for buffer in buffers))
+      arrays = tuple(array for name, array in small.npy.items() if name not in CONSTANT_INPUTS)
 
       def reset():
         # The local history is idle at a handover. Keep the existing buffers
@@ -128,6 +171,8 @@ def _adapter_class():
         for view in views:
           view.fill(0)
         small.prev_desire.fill(0)
+        if chronos:
+          small.turn_frames = 0
         for array in arrays:
           array.fill(0)
 
@@ -148,22 +193,37 @@ def main():
   _adapter_class().main()
 
 
-def link_on() -> bool:
+def _setting() -> str:
   """The Jetlink setting, read as a file, so it works with no jetlink at all."""
-  prefix = os.environ.get("OPENPILOT_PREFIX", "")
-  root = os.environ.get("PARAMS_ROOT") or ("/data/params" if os.path.isfile("/AGNOS") else
-                                           os.path.expanduser(f"~/.comma{prefix}/params"))
+  from openpilot.common.params_paths import params_path
+  root = params_path() or os.path.expanduser(f"~/.comma{os.environ.get('OPENPILOT_PREFIX', '')}/params")
   try:
     with open(os.path.join(root, os.environ.get("OPENPILOT_PREFIX", "d"), "JetlinkMode")) as f:
-      return f.read().strip() in ("1", "2")
+      return f.read().strip()
   except OSError:
-    return False
+    return ""
+
+
+def link_set() -> bool:
+  """Is Jetlink set to any link, Wi-Fi to an iPhone's hotspot (3, set over SSH only) included?"""
+  return _setting() in ("1", "2", "3")
+
+
+def holds_port() -> bool:
+  """Does the link take the comma's USB-C port? Wi-Fi does not."""
+  return _setting() in ("1", "2")
+
+
+def link_on() -> bool:
+  """holds_port(), by the name modeld.py asks it: with the port free, a cable in it may be a Chestnut that is slow to
+  appear. FLM pins modeld.py by hash, so the name stays."""
+  return holds_port()
 
 
 def coherent_warp():
   """What modeld's small model moves its warp's output with before warmup links the warp: Jetlink's
   make_coherent, with Jetlink on and off legacy9d, where the link sends that output (jetlink_warp). Else None."""
-  if not link_on():
+  if not link_set():
     return None
   from openpilot.starpilot.models.runtime_bridge.runtime import selected_legacy
   if selected_legacy():
@@ -189,10 +249,10 @@ def hooks():
     return _NoJetlink(f"jetlink is missing: {e}")
   try:
     if not supported_device():
-      return Off(UNSUPPORTED, link_on=link_on)
-    return Hooks(API, adapter, link_on=link_on, log=_cloudlog)
+      return Off(UNSUPPORTED, link_on=link_set)
+    return Hooks(API, adapter, link_on=link_set, log=_cloudlog)
   except Exception as e:
-    return Off(str(e), link_on=link_on)
+    return Off(str(e), link_on=link_set)
 
 
 class _NoJetlink:
@@ -208,7 +268,7 @@ class _NoJetlink:
     return None
 
   def reason(self):
-    return self._why if link_on() else None
+    return self._why if link_set() else None
 
   def prepare(self, chestnut):
     return False

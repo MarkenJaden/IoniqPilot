@@ -14,7 +14,8 @@ import numpy as np
 from openpilot.cereal import messaging
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.starpilot.lateral.lane_centering import (ControlMode, LaneCenteringController, LaneCenteringInput,
-                                                       LaneCenteringSettings, MAX_CORRECTION, raw_correction)
+                                                       LaneCenteringSettings, MAX_CORRECTION, POSITION_MAX_JERK,
+                                                       POSITION_STEADY_OVERLAP, POSITION_STEADY_RELEASE_JERK, STRENGTH_BASELINE, raw_correction)
 
 
 XS = [float(i) for i in range(51)]
@@ -242,6 +243,130 @@ class TestCurvePositionFeedback(unittest.TestCase):
     self.assertAlmostEqual(final, source.base_curvature, delta=1e-8)
     self.assertAlmostEqual(controller._position_trim, 0., delta=1e-5)
 
+  def recovering(self):
+    from openpilot.starpilot.lateral.lane_clearance import _center_motion
+    source = self.source(0.)
+    x, y, _ = _center_motion(source.base_curvature, source.base_curvature, source.speed_mps, .1)
+    x, y = np.r_[0., x, 50.], np.r_[0., y, y[-1]]
+    for index, shift in ((1, -1.8), (2, 1.8)):
+      source.model.laneLines[index].x = x.tolist()
+      source.model.laneLines[index].y = (y + shift).tolist()
+    return source
+
+  def test_steady_trim_counts_the_fast_term_at_the_overlap_share(self):
+    source = self.source()
+    stacked, steady = LaneCenteringController(), LaneCenteringController(steady_position_trim=True)
+    fast = self.run_fresh(LaneCenteringController(), replace(source, lateral_delay_s=None), 600)
+    summed = self.run_fresh(stacked, source, 300)
+    held = self.run_fresh(steady, source, 300)
+    self.assertLess(steady._position_trim, -.2)
+    self.assertAlmostEqual(steady._position_trim, stacked._position_trim)
+    quick, slow = abs(fast.correction), abs(steady._position_trim) / source.speed_mps ** 2
+    share = (max(quick, slow) + POSITION_STEADY_OVERLAP * min(quick, slow)) / (quick + slow)
+    self.assertLess(abs(fast.correction), abs(held.correction))
+    self.assertLess(abs(held.correction), abs(summed.correction))
+    self.assertAlmostEqual(held.correction / summed.correction, share, delta=.03)
+
+  def test_steady_trim_eases_off_when_recovery_limits_it(self):
+    for strength in (.5, STRENGTH_BASELINE, 3.):
+      with self.subTest(strength=strength):
+        source = self.source()
+        source = replace(source, settings=replace(source.settings, strength=strength))
+        controller = LaneCenteringController(steady_position_trim=True)
+        self.run_fresh(controller, source, 600)
+        before = controller._position_trim
+        self.assertLess(before, -.05)
+        source = replace(self.recovering(), settings=source.settings)
+        result = controller.update(replace(source, model_sample_id=1000))
+        assert result.candidate_curvature is not None
+        assert source.measured_curvature is not None and source.lateral_delay_s is not None
+        final = controller.guard_applied(source.model, source.base_curvature, result.candidate_curvature,
+                                         source.measured_curvature, source.speed_mps, source.lateral_delay_s)
+        step = POSITION_STEADY_RELEASE_JERK * min(1., strength / STRENGTH_BASELINE) * source.elapsed_seconds
+        self.assertAlmostEqual(final, source.base_curvature, delta=1e-8)
+        self.assertAlmostEqual(controller._position_trim, before + step, delta=1e-9)
+
+  def test_steady_trim_crosses_to_the_far_side_at_a_bounded_rate(self):
+    source = self.source()
+    controller = LaneCenteringController(steady_position_trim=True)
+    self.run_fresh(controller, source, 300)
+    previous = controller._position_trim
+    self.assertLess(previous, -.2)
+    source = self.source(-.6)
+    for tick in range(400):
+      controller.update(replace(source, model_sample_id=2000 + tick // 5,
+                                measured_curvature=source.base_curvature + controller._correction))
+      self.assertLessEqual(abs(controller._position_trim - previous), POSITION_STEADY_RELEASE_JERK * source.elapsed_seconds + 1e-12)
+      previous = controller._position_trim
+    self.assertGreater(previous, 0.)
+
+  def test_steady_trim_keeps_the_stacked_bound(self):
+    source = self.source(1.)
+    stacked, steady = LaneCenteringController(), LaneCenteringController(steady_position_trim=True)
+    self.run_fresh(stacked, source, 3000, following=False)
+    self.run_fresh(steady, source, 3000, following=False)
+    self.assertLess(steady._position_trim, -.5)
+    self.assertAlmostEqual(steady._position_trim, stacked._position_trim)
+
+  def test_steady_trim_yields_to_an_opposing_fast_term_without_reversing_it(self):
+    for strength in (.5, STRENGTH_BASELINE):
+      with self.subTest(strength=strength):
+        source = self.source(1.)
+        settings = replace(source.settings, strength=strength)
+        controller = LaneCenteringController(steady_position_trim=True)
+        self.run_fresh(controller, replace(source, settings=settings), 3000, following=False)
+        previous = controller._position_trim
+        self.assertLess(previous, -.3)
+        source = replace(self.source(-.3), settings=settings)
+        step = POSITION_STEADY_RELEASE_JERK * min(1., strength / STRENGTH_BASELINE) * source.elapsed_seconds
+        released = None
+        for tick in range(1500):
+          result = controller.update(replace(source, model_sample_id=9000 + tick // 5,
+                                             measured_curvature=source.base_curvature + controller._correction))
+          trim = controller._position_trim
+          if released is None and trim < 0.:
+            self.assertAlmostEqual(trim, min(0., previous + step), delta=1e-12)
+            self.assertGreater(controller._position_age, 0.)
+          elif released is None:
+            released = tick
+            self.assertEqual(controller._position_age, 0.)
+            if step < source.elapsed_seconds:
+              self.assertGreater(result.correction, 0.)
+          previous = trim
+        assert released is not None
+        self.assertGreater(released, 10)
+        self.assertGreater(controller._position_trim, 0.)
+
+  def test_steady_trim_drops_at_once_on_full_breakaway(self):
+    source = self.source()
+    controller = LaneCenteringController(steady_position_trim=True)
+    self.run_fresh(controller, source, 300)
+    self.assertLess(controller._position_trim, -.2)
+    source = replace(source, settings=replace(source.settings, e2e_authority=1.))
+    controller.update(replace(source, model_sample_id=1000))
+    self.assertEqual(controller._position_trim, 0.)
+    self.assertEqual(controller._position_age, 0.)
+
+  def test_steady_trim_still_drops_on_withdrawal(self):
+    for reason in ('override', 'signal', 'confidence', 'motion', 'inactive'):
+      with self.subTest(reason=reason):
+        source = self.source()
+        controller = LaneCenteringController(steady_position_trim=True)
+        self.run_fresh(controller, source, 300)
+        self.assertLess(controller._position_trim, 0.)
+        if reason == 'override':
+          source = replace(source, driver_override=True)
+        elif reason == 'signal':
+          source = replace(source, turn_signal_active=True)
+        elif reason == 'confidence':
+          source.model.laneLineProbs = [.0, .1, .1, .0]
+        elif reason == 'motion':
+          source = replace(source, lateral_delay_s=None)
+        else:
+          source = replace(source, lateral_active=False)
+        controller.update(replace(source, model_sample_id=1000))
+        self.assertEqual(controller._position_trim, 0.)
+
   def test_feedback_build_and_reversal_retain_the_acceleration_rate_bound(self):
     controller = LaneCenteringController()
     previous = 0.
@@ -288,6 +413,25 @@ class TestCurvePositionFeedback(unittest.TestCase):
 
 
 class TestLaneCentering(unittest.TestCase):
+  def test_minimum_speed_tapers_and_clears_only_the_centering_correction(self):
+    controller = LaneCenteringController()
+    source = observation()
+    source = replace(source, settings=replace(source.settings, minimum_speed_mps=20.))
+    fast = replace(source, speed_mps=23.)
+    full = settled(controller, fast)
+    self.assertEqual(full, settled(LaneCenteringController(), observation(speed_mps=23.)))
+    self.assertGreater(full.correction, 0.)
+    half = replace(source, speed_mps=21.)
+    self.assertAlmostEqual(settled(controller, half).correction,
+                           .5 * settled(LaneCenteringController(), observation(speed_mps=21.)).correction, places=6)
+    near = controller.update(replace(source, speed_mps=20.01))
+    self.assertLessEqual(abs(near.correction), MAX_CORRECTION * .0051)
+    for speed in (20., 19.99, 15.):
+      result = controller.update(replace(source, speed_mps=speed))
+      self.assertEqual((result.candidate_curvature, result.correction), (source.base_curvature, 0.))
+    self.assertEqual(controller.update(fast), LaneCenteringController().update(fast))
+    self.assertEqual(controller.update(replace(fast, driver_override=True)).correction, 0.)
+
   def test_lane_width_avoids_first_use_numpy_median_import(self):
     from openpilot.starpilot.lateral.lane_tracking import SingleLineTracker
     tracker = SingleLineTracker()
@@ -794,6 +938,26 @@ class TestSingleLineTracking(unittest.TestCase):
       applied = controller.guard_applied(m, base, first.candidate_curvature, base, speed, .1) - base
       self.assertAlmostEqual(applied, first.correction, delta=1e-12)
 
+  def test_guard_rejection_of_clipped_step_preserves_the_rest_of_the_correction(self):
+    speed = 22.
+    for sign in (-1., 1.):
+      controller = LaneCenteringController()
+      source = observation(model(left=-1.8, right=1.8, path=0.), base_curvature=0., speed_mps=speed,
+                           measured_curvature=0., lateral_delay_s=.3)
+      controller.update(source)
+      controller._correction = sign * .3 / speed ** 2
+      rejected_step = sign * .05 / speed ** 2
+
+      applied = controller.guard_applied(source.model, 0., rejected_step, 0., speed, .3)
+
+      self.assertEqual(applied, 0.)
+      self.assertAlmostEqual(controller._correction * speed ** 2, sign * .25)
+      following = controller.update(source)
+      self.assertLessEqual(abs(following.correction - sign * .25 / speed ** 2) * speed ** 2, .01 + 1e-12)
+
+      self.assertEqual(controller.guard_applied(source.model, 0., rejected_step, 0., speed, None), 0.)
+      self.assertEqual(controller._correction, 0.)
+
   def test_nudge_build_and_reversal_respect_lateral_acceleration_rate(self):
     for speed in (5., 20., 35.):
       controller = LaneCenteringController()
@@ -1242,3 +1406,52 @@ class TestVehicleClearance(unittest.TestCase):
     for height in (True, 0., math.nan, math.inf, 4.):
       self.assertFalse(BodyDimensions(1.88, 4.855, height).valid)
 
+
+
+class TestCamryHighwayCentering(unittest.TestCase):
+  def test_small_centering_correction_is_damped_at_speed(self):
+    source = observation(model(left=-1.67, right=1.93), base_curvature=0., measured_curvature=0.,
+                         speed_mps=26., lateral_delay_s=.32)
+    baseline = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), source, 300, following=False)
+    damped = TestCurvePositionFeedback.run_fresh(LaneCenteringController(damp_centered_highway=True), source, 300, following=False)
+    self.assertGreater(baseline.correction, 0.)
+    self.assertAlmostEqual(damped.correction / baseline.correction, .25, places=4)
+
+  def test_full_correction_remains_at_lower_speed_or_with_more_displacement(self):
+    for speed, left, right in ((17., -1.67, 1.93), (26., -1.40, 2.20)):
+      with self.subTest(speed=speed):
+        source = observation(model(left=left, right=right), base_curvature=0., measured_curvature=0.,
+                             speed_mps=speed, lateral_delay_s=.32)
+        baseline = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), source, 300, following=False)
+        damped = TestCurvePositionFeedback.run_fresh(LaneCenteringController(damp_centered_highway=True), source, 300, following=False)
+        self.assertGreater(baseline.correction, 0.)
+        self.assertEqual(damped, baseline)
+
+  def test_sustained_position_feedback_stays_active(self):
+    source = observation(model(left=-1.58, right=2.02), base_curvature=0., measured_curvature=0.,
+                         speed_mps=26., lateral_delay_s=.32)
+    baseline = LaneCenteringController()
+    damped = LaneCenteringController(damp_centered_highway=True)
+    for controller in (baseline, damped):
+      TestCurvePositionFeedback.run_fresh(controller, source, 300, following=False)
+    self.assertGreater(baseline._position_trim, 0.)
+    self.assertEqual(damped._position_trim, baseline._position_trim)
+
+
+class TestCenteredDamping(unittest.TestCase):
+  def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):
+    for speed, base, offset, damped in ((11., .001, .13, True), (16., -.0005, -.13, True),
+                                        (11., -.001, .13, False), (11., .001, .4, False),
+                                        (11., .005, .13, False), (25., .0002, .13, False)):
+      with self.subTest(speed=speed, base=base, offset=offset):
+        source = TestCurvePositionFeedback.source(-offset, base, authority=0.)
+        source = replace(source, speed_mps=speed, lateral_delay_s=.25)
+        with patch('openpilot.starpilot.lateral.lane_centering._damp_centering_reinforcement', side_effect=lambda correction, *_: correction):
+          baseline = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), source, 80, following=False)
+        candidate = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), source, 80, following=False)
+        self.assertGreater(abs(baseline.correction), 0.)
+        if damped:
+          self.assertLess(abs(candidate.correction), .5 * abs(baseline.correction))
+          self.assertGreater(candidate.correction * baseline.correction, 0.)
+        else:
+          self.assertEqual(candidate, baseline)

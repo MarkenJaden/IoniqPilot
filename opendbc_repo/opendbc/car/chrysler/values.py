@@ -14,6 +14,7 @@ class ChryslerSafetyFlags(IntFlag):
   RAM_HD = 2
   AOL_PACIFICA_HYBRID_SET_GUARD = 8
   JEEP_BRAKE_HOLD = 4
+  PACIFICA_HYBRID_ECO = 16
 
 
 class ChryslerFlags(IntFlag):
@@ -98,7 +99,7 @@ class CAR(Platforms):
       ChryslerCarDocs("Ram 2500 2020-24", car_parts=CarParts.common([CarHarness.ram])),
       ChryslerCarDocs("Ram 3500 2019-22", car_parts=CarParts.common([CarHarness.ram])),
     ],
-    ChryslerCarSpecs(mass=3405., wheelbase=3.785, steerRatio=15.61, minSteerSpeed=16.),
+    ChryslerCarSpecs(mass=3405., wheelbase=3.785, steerRatio=15.61, tireStiffnessFactor=0.30, minSteerSpeed=16.),
     {Bus.pt: 'chrysler_ram_hd_generated'},
   )
 
@@ -132,6 +133,10 @@ RAM_DT = {CAR.RAM_1500_5TH_GEN, }
 RAM_HD = {CAR.RAM_HD_5TH_GEN, }
 RAM_CARS = RAM_DT | RAM_HD
 CUSW_CARS = {CAR.JEEP_CHEROKEE_5TH_GEN, }
+PACIFICA_HYBRID_ECO_CARS = frozenset({
+  CAR.CHRYSLER_PACIFICA_2018_HYBRID,
+  CAR.CHRYSLER_PACIFICA_2019_HYBRID,
+})
 
 
 CHRYSLER_VERSION_REQUEST = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) + \

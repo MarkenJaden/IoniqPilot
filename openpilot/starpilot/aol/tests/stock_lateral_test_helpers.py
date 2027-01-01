@@ -58,7 +58,9 @@ def callers(cleanup, family, lateral_only):
   card.slc_producer_session = 'authority-card'
   physical = car_state()
   physical.cruiseState.available = True
+  assert card.aol_card_intent is not None
   card.aol_card_intent.update(physical, now_ns=9_990_000_000)
+  assert card.aol_card_intent is not None
   assert card.aol_card_intent.allowed_latch, 'Actual family main-edge owner did not arm'
 
   def receive(now, state=None):
@@ -87,6 +89,7 @@ def callers(cleanup, family, lateral_only):
     ):
       actual, rd = card.state_update()
     assert actual is physical
+    assert card.aol_card_intent is not None
     return card.aol_card_intent.allowed_latch
 
   for tick in (0, 1):
@@ -161,14 +164,18 @@ def _hkg_family_callers(self, full_op=True):
   self.assertEqual(card.CP.to_dict(), sd.CP.to_dict())
   from openpilot.starpilot.aol.vehicle import policy_for
 
+  assert card.aol_card_intent is not None
   self.assertEqual(card.aol_card_intent.explicit_latch, policy_for(card.CP).explicit_latch)
   card.slc_producer_session = 'authority-card'
   cs = car_state()
   cs.cruiseState.available = True
+  assert card.aol_card_intent is not None
   card.aol_card_intent.update(cs, now_ns=9_980_000_000)
   cs.buttonEvents = [car.CarState.ButtonEvent(type=car.CarState.ButtonEvent.Type.lkas, pressed=True)]
+  assert card.aol_card_intent is not None
   card.aol_card_intent.update(cs, now_ns=9_990_000_000)
   cs.buttonEvents = []
+  assert card.aol_card_intent is not None
   self.assertTrue(card.aol_card_intent.allowed_latch)
 
   def receive(now, *, axis=None, event=None, state=None):
@@ -199,9 +206,11 @@ def _hkg_family_callers(self, full_op=True):
     ):
       actual, _ = card.state_update()
     self.assertIs(actual, observed)
+    assert card.aol_card_intent is not None
     return card.aol_card_intent.allowed_latch
 
   def drive(tick, **kwargs):
+    assert card.aol_card_intent is not None
     kwargs.setdefault('latched', card.aol_card_intent.allowed_latch)
     return step(tick, **kwargs)
 
@@ -285,27 +294,33 @@ def _honda_family_callers(self, full_op=True):
   sd, controls, step = self._authority_callers(full_op, cp=cp, genuine_events=True)
   self.assertTrue(sd.aol_replay)
   self.assertIn('aolIntentWire', sd.sm.services)
-  from opendbc.car.honda.stock_aol import qualified
+  from opendbc.car.honda.stock_aol import manual_aol, qualified
   from openpilot.selfdrive.selfdrived.events import ET
 
   self.assertTrue(qualified(card.CP, marked_only=True))
-  self.assertIn(card.CP.transmissionType, (car.CarParams.TransmissionType.automatic, car.CarParams.TransmissionType.cvt))
+  if not manual_aol(card.CP):   # the manual Fit is the only Honda with AOL and no gearbox message
+    self.assertIn(card.CP.transmissionType, (car.CarParams.TransmissionType.automatic, car.CarParams.TransmissionType.cvt))
   rules = sd.events.event_rules[log.OnroadEvent.EventName.cruiseDisabled]
   self.assertIn(ET.USER_DISABLE, rules)
   self.assertNotIn(ET.IMMEDIATE_DISABLE, rules)
   self.assertEqual(card.CP.to_dict(), sd.CP.to_dict())
   from openpilot.starpilot.aol.vehicle import policy_for
 
+  assert card.aol_card_intent is not None
   self.assertEqual(card.aol_card_intent.explicit_latch, policy_for(card.CP).explicit_latch)
   card.slc_producer_session = 'authority-card'
   cs = car_state()
   cs.cruiseState.available = False
+  assert card.aol_card_intent is not None
   card.aol_card_intent.update(cs, now_ns=9_970_000_000)
   cs.cruiseState.available = True
+  assert card.aol_card_intent is not None
   card.aol_card_intent.update(cs, now_ns=9_980_000_000)
   cs.buttonEvents = [car.CarState.ButtonEvent(type=car.CarState.ButtonEvent.Type.lkas, pressed=True)]
+  assert card.aol_card_intent is not None
   card.aol_card_intent.update(cs, now_ns=9_990_000_000)
   cs.buttonEvents = []
+  assert card.aol_card_intent is not None
   self.assertTrue(card.aol_card_intent.allowed_latch)
 
   actual_clock_gettime_ns = time.clock_gettime_ns
@@ -341,9 +356,11 @@ def _honda_family_callers(self, full_op=True):
       self.assertTrue(card.startup_panda_configured())
       actual, _ = card.state_update()
     self.assertIs(actual, observed)
+    assert card.aol_card_intent is not None
     return card.aol_card_intent.allowed_latch
 
   def drive(tick, **kwargs):
+    assert card.aol_card_intent is not None
     kwargs.setdefault('latched', card.aol_card_intent.allowed_latch)
     return step(tick, **kwargs)
 

@@ -102,9 +102,9 @@ class TestHighlanderAol(unittest.TestCase):
     for car in (CAR.TOYOTA_PRIUS, CAR.TOYOTA_PRIUS_RETROFIT):
       fw = [structs.CarParams.CarFw(ecu=structs.CarParams.Ecu.eps,
              fwVersion=b'8965B47070\x00\x00\x00\x00\x00\x00')]
-      # This legacy EPS73 owner consumes eight-byte smartDSU traffic, not advertisements.
+      # This retrofit EPS54 owner consumes eight-byte smartDSU traffic, not advertisements.
       cp = CarInterface.get_params(car, {0: {0x2FF: 8}, 1: {}, 2: {}}, fw, False, False, False)
-      self.assertEqual(cp.safetyConfigs[0].safetyParam, 0x8049)
+      self.assertEqual(cp.safetyConfigs[0].safetyParam, 0x8036)
       self.assertTrue(qualified(cp))
       for reduced in (False, True):
         selected = cp.as_reader().as_builder()
@@ -112,7 +112,7 @@ class TestHighlanderAol(unittest.TestCase):
           self.assertTrue(prepare_stock(selected))
         selected.alternativeExperience = 32
         self.assertTrue(qualified(selected, marked_only=True))
-        self.assertEqual(selected.safetyConfigs[0].safetyParam, 0x8249 if reduced else 0x8049)
+        self.assertEqual(selected.safetyConfigs[0].safetyParam, 0x8236 if reduced else 0x8036)
         for mutation in ('identity', 'flags', 'word', 'long', 'experience', 'passive', 'model'):
           bad = selected.as_reader().as_builder()
           if mutation == 'identity':
@@ -139,13 +139,10 @@ class TestHighlanderAol(unittest.TestCase):
       for alpha in (False, True):
         with self.subTest(car=car, alpha=alpha):
           cp = CarInterface.get_params(car, gen_empty_fingerprint(), [], alpha, False, False)
-          cp.flags |= int(ToyotaFlags.ARS510_RADAR)
-          expected = car == CAR.TOYOTA_RAV4_TSS2_2022 and not alpha
-          self.assertEqual(qualified(cp), expected)
+          cp.flags |= int(ToyotaFlags.ARS510_RADAR)  # the ACC target receiver also runs under the radar disable
+          self.assertTrue(qualified(cp))
           cp.alternativeExperience = 32
-          self.assertEqual(qualified(cp, marked_only=True), expected)
-          cp.flags |= int(ToyotaFlags.ARS510_FUSED)
-          self.assertFalse(qualified(cp))
+          self.assertTrue(qualified(cp, marked_only=True))
 
   def test_radar_torque_factory_stock_and_alpha_transport(self):
     from opendbc.car.toyota.carcontroller import CarController
@@ -202,7 +199,8 @@ class TestHighlanderAol(unittest.TestCase):
             self.assertTrue(policy.full_axis_runtime_required)
             cp.alternativeExperience |= policy.alternative_experience_addition
             preferences.finalize(cp)
-            expected = 288 if hold and (car == CAR.TOYOTA_CAMRY_TSS2 or hybrid and car == CAR.TOYOTA_RAV4_TSS2) else 160 if hold else 32
+            aeb_hold = car == CAR.TOYOTA_CAMRY_TSS2 or (hybrid and car in (CAR.TOYOTA_RAV4_TSS2, CAR.TOYOTA_COROLLA_TSS2))
+            expected = 288 if hold and aeb_hold else 160 if hold else 32
             self.assertEqual(cp.alternativeExperience, expected)
             self.assertTrue(qualified(cp, marked_only=True))
             for experience in (33, 416, 288 if expected != 288 else 160):
@@ -317,12 +315,12 @@ class TestHighlanderAol(unittest.TestCase):
           with patch('openpilot.selfdrive.car.card.messaging.recv_one_retry', return_value=SimpleNamespace(can=[1])), \
                patch('openpilot.selfdrive.car.card.get_car', side_effect=discover):
             selected = Car()
-          aeb_hold = car == CAR.TOYOTA_CAMRY_TSS2 or hybrid and car == CAR.TOYOTA_RAV4_TSS2
+          aeb_hold = car == CAR.TOYOTA_CAMRY_TSS2 or (hybrid and car in (CAR.TOYOTA_RAV4_TSS2, CAR.TOYOTA_COROLLA_TSS2))
           self.assertEqual(selected.CP.alternativeExperience, 288 if hold and aeb_hold else 160 if hold else 32)
           self.assertEqual(bool(selected.CP.flags & ToyotaFlags.AUTO_BRAKE_HOLD), hold)
           self.assertTrue(qualified(selected.CP, marked_only=True))
           if prepared_cp is not None:
-            self.assertEqual(selected.CP.safetyConfigs[0].safetyParam, 0x8249 if filter_disabled or late_disable else 0x8049)
+            self.assertEqual(selected.CP.safetyConfigs[0].safetyParam, 0x8236 if filter_disabled or late_disable else 0x8036)
             self.assertEqual(selected.CP.openpilotLongitudinalControl, not (filter_disabled or late_disable))
             self.assertFalse(selected.CP.autoResumeSng)
           with structs.CarParams.from_bytes(saved.get('CarParams')) as published:
@@ -334,6 +332,8 @@ class TestHighlanderAol(unittest.TestCase):
           self.assertTrue(sd.aol_replay)
           state = structs.CarState(canValid=True, gearShifter=structs.CarState.GearShifter.drive)
           state.cruiseState.available = True
+          assert selected.aol_card_intent is not None
           selected.aol_card_intent.update(state.as_reader())
+          assert selected.aol_card_intent is not None
           self.assertEqual(selected.aol_card_intent.allowed_latch, enabled)
           del controls, sd, selected
