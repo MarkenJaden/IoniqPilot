@@ -1,7 +1,7 @@
 import unittest
 from tinygrad import Tensor, dtypes, Variable
-from tinygrad.helpers import Context, GlobalCounters, getenv, DEBUG
-from tinygrad.uop.ops import graph_rewrite, PatternMatcher, UPat, Ops, UOp
+from tinygrad.helpers import Context, DEBUG
+from tinygrad.uop.ops import UOp
 
 class TestDoubleMatmul(unittest.TestCase):
   def test_double_matmul(self):
@@ -47,11 +47,44 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  def test_reshape_keeps_nested_index_gate(self):
+    # a reshape drops clauses only from its own index's gate, a read inside the index keeps its gate
+    x = Tensor([7, 8, 9, 10, 11, 12]).realize().reshape(3, 2)
+    a = Tensor([0, 1]).realize() + 1
+    v = Variable("v", 0, 3).bind(2)
+    self.assertEqual(Tensor(x.uop.index(a.uop.index(v.valid(v<2)), 1)).item(), 8)
+
+  def test_reshape_index_gate_in_index_math(self):
+    # a gate inside the index math gates the value through a reshape, also when the index needs it to stay in bounds
+    b = Tensor([1, 2, 3, 4]).realize()
+    w, v = Variable("w", 0, 1).bind(1), Variable("v", 0, 3).bind(2)
+    self.assertEqual(Tensor(b.reshape(2, 2).uop.index(UOp.const(1).valid(w<1)+0, 1)).item(), 0)
+    self.assertEqual(Tensor((b*3+1).reshape(2, 2).uop.index(v.valid(v<2)+0, 1)).item(), 0)
+
+  def test_pad_inlined_stage(self):
+    # a padded lane reads 0 from an inlined stage that uses its range as data and loads at it
+    with Context(NOOPT=1):
+      x = ((Tensor([5, 6]) + Tensor.arange(2)) == 7).where(0, 1).pad((1, 0)).expand(2, 3)
+      self.assertListEqual(Tensor.full((2, 3), 42).contiguous().realize().assign(x).tolist(), [[0, 1, 0]]*2)
+
   def test_variable_data_and_shape(self):
     # the same Variable has a data edge through CAST and a structural edge through SHRINK
     v = Variable("shared_v", 1, 10).bind(3)
     t = Tensor.ones(10)[:v] * Tensor(v.cast(dtypes.float))
     self.assertEqual(t.sum().item(), 9)
+
+  def test_variable_data_and_shape_one_arg(self):
+    v = Variable("v", 1, 10).bind(5)
+    call, = (Tensor.empty(10)[:v] + v).schedule_linear().src
+    self.assertEqual(sum(s.is_variable for s in call.src[1:]), 1)
+
+  def test_variable_nested_range_bound(self):
+    # a range bound by another range is kernel-local, it is not an arg
+    i = UOp.range(Variable("v", 1, 8).bind(3), 0)
+    j = UOp.range(i+1, 1)
+    x = Tensor.zeros(64, dtype=dtypes.int).contiguous().realize().uop
+    out = Tensor(x.after(x.index(i*8+j).store((i*8+j+1).cast(dtypes.int)).end(i, j)))
+    self.assertListEqual(out.tolist(), [k+1 if k%8 <= k//8 < 3 else 0 for k in range(64)])
 
   def test_matmul_relu_cat(self):
     a = Tensor.ones(100, 512).contiguous().realize()
@@ -64,7 +97,7 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(res.numpy()[-1, :16].tolist(), [512] * 16)
 
   def test_multi_gather(self):
-    # regression test: local bufferize must have device set for const_like to work
+    # regression test: local STAGE must have device set for const_like to work
     # NOTE: with uint type, this will become a long and fail on WEBGPU
     forest = Tensor(list(range(8)), dtype='int')
     idx = Tensor([0, 0], dtype='int')
@@ -74,76 +107,7 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     result = (node_val + node_val2).numpy()
     self.assertEqual(result.tolist(), [1, 1])
 
-if getenv("BIG") > 2:
-  # llama 8B (8192)
-  BS, HEADS, SEQLEN, EMB = 4, 32, 8192, 128
-elif getenv("BIG") > 1:
-  # llama 8B
-  BS, HEADS, SEQLEN, EMB = 4, 32, 2048, 128
-elif getenv("BIG") > 0:
-  # bigger
-  BS, HEADS, SEQLEN, EMB = 4, 32, 128, 128
-else:
-  BS, HEADS, SEQLEN, EMB = 4, 2, 16, 8
-
-def fa():
-  Tensor.manual_seed(1337)
-  with Context(DEBUG=0): q,k,v = [Tensor.rand(BS, HEADS, SEQLEN, EMB).contiguous().realize() for _ in range(3)]
-  GlobalCounters.reset()
-  return q.scaled_dot_product_attention(k, v)
-
 # contiguous + reduce can support ranges?
-
-@unittest.skip("pm_rangeify no longer exists. test this in a different way")
-class TestRangeifyPM(unittest.TestCase):
-  def setUp(self): self.base = Tensor.empty(10*10).reshape(10, 10).contiguous()
-  def assert_same(self, a, b):
-    def run_pm_rangeify(t:Tensor):
-      from tinygrad.schedule.rangeify import pm_rangeify, RangeifyContext
-      sink = t.uop.sink()
-      pm_realize = PatternMatcher([(UPat(Ops.STAGE, name="x"), lambda x: x.replace(op=Ops.REALIZE))])
-      sink = graph_rewrite(sink, pm_realize)
-      return graph_rewrite(sink, pm_rangeify, ctx=RangeifyContext())
-    self.assertIs(run_pm_rangeify(a.contiguous()), run_pm_rangeify(b.contiguous()))
-
-  def test_nothing_match(self):
-    a = self.base.pad(((0,0),(0,1)))
-    b = self.base.pad(((0,0),(0,1)))
-    self.assert_same(a, b)
-
-  def test_reshape_match(self):
-    a = self.base
-    b = self.base.reshape(100).reshape(10, 10)
-    self.assert_same(a, b)
-
-  def test_permute_reshape_match(self):
-    a = self.base
-    b = self.base.permute(1,0).reshape(100).reshape(10, 10).permute(1,0)
-    self.assert_same(a, b)
-
-  def test_padded_permute_match(self):
-    a = self.base.pad(((0,0),(0,1)))
-    b = self.base.permute(1,0).pad(((0,1),(0,0))).permute(1,0)
-    self.assert_same(a, b)
-
-  @unittest.expectedFailure
-  def test_padded_reshape_match(self):
-    a = self.base.pad(((0,0),(0,1)))
-    b = self.base.reshape(100).reshape(10, 10).pad(((0,0),(0,1)))
-    self.assert_same(a, b)
-
-  @unittest.expectedFailure
-  def test_padded_permute_reshape_match(self):
-    a = self.base.pad(((0,0),(0,1)))
-    b = self.base.permute(1,0).reshape(100).reshape(10, 10).pad(((0,1),(0,0))).permute(1,0)
-    self.assert_same(a, b)
-
-  # why is this failing?
-  @unittest.expectedFailure
-  def test_cross_pad_match(self):
-    a = self.base.pad(((0,0),(0,1))).pad(((0,1),(0,0)))
-    b = self.base.pad(((0,1),(0,0))).pad(((0,0),(0,1)))
-    self.assert_same(a, b)
 
 if __name__ == '__main__':
   unittest.main()

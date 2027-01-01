@@ -1,7 +1,7 @@
-import unittest, threading, time, json
+import unittest, threading, time, json, socket, re
 from unittest.mock import Mock, patch
 from tinygrad.llm.model import Transformer, TransformerConfig
-from tinygrad.llm.serve import StreamRouter, parse_tool_call
+from tinygrad.llm.serve import Request, StreamRouter, disconnected, parse_tool_call, DSML
 
 TEST_CONFIG = TransformerConfig(num_blocks=1, dim=64, hidden_dim=128, n_heads=2, n_kv_heads=2,
                            norm_eps=1e-5, vocab_size=100, head_dim=32, rope_theta=10000.0, rope_dim=32, v_head_dim=32, max_context=32)
@@ -34,6 +34,34 @@ class TestParseToolCall(unittest.TestCase):
     for call in ("not a call", "read<arg_key>path</arg_key>", "read<arg_key>path</arg_key><arg_value>unfinished",
                  "read<arg_key>path</arg_key><arg_value>a</arg_value>trailing junk"):
       self.assertIsNone(parse_tool_call(call))
+
+  def test_invalid_dsml_call(self):
+    # a parameter cut off by the end of generation must not turn into a call without it
+    param = f'<{DSML}parameter name="path" string="true">a</{DSML}parameter>'
+    for args in (f'<{DSML}parameter name="path" string="true">REA', f'{param}\n<{DSML}parameter name="n" str', f'{param}trailing junk'):
+      self.assertIsNone(parse_tool_call(f'name="read">\n{args}'))
+
+class TestDisconnected(unittest.TestCase):
+  def setUp(self):
+    self.client, self.server = socket.socketpair()
+    self.addCleanup(self.client.close)
+    self.addCleanup(self.server.close)
+
+  def test_idle(self):
+    self.assertFalse(disconnected(self.server))
+
+  def test_client_closed(self):
+    self.client.close()
+    self.assertTrue(disconnected(self.server))
+
+  def test_server_closed(self):
+    self.server.close()
+    self.assertTrue(disconnected(self.server))
+
+  def test_peeks(self):
+    self.client.send(b"a")
+    self.assertFalse(disconnected(self.server))
+    self.assertEqual(self.server.recv(1, socket.MSG_DONTWAIT), b"a")
 
 class TestLLMServer(unittest.TestCase):
   """Integration tests using the real OpenAI client."""
@@ -105,14 +133,21 @@ class TestLLMServer(unittest.TestCase):
       for token in (300, 301, 999):
         ids.append(token)
         yield token
-    with patch.object(self.mock_model, "generate", side_effect=generate):
+    with patch.object(self.mock_model, "generate", side_effect=generate), patch.object(self.mock_model, "get_start_pos", return_value=2):
       chunks = list(self.client.chat.completions.create(
         model="test", messages=[{"role": "user", "content": "Hello"}], stream=True, stream_options={"include_usage": True}))
     last_chunk = chunks[-1]
-
     self.assertEqual(last_chunk.usage.prompt_tokens, 3)
     self.assertEqual(last_chunk.usage.completion_tokens, 2)
     self.assertEqual(last_chunk.usage.total_tokens, 5)
+    self.assertEqual(last_chunk.usage.prompt_tokens_details.cached_tokens, 2)
+
+  def test_stream_with_continuous_usage(self):
+    with patch.object(self.mock_model, "generate", side_effect=lambda ids, **kwargs: iter([300, 301, 999])):
+      chunks = list(self.client.chat.completions.create(model="test", messages=[{"role": "user", "content": "Hello"}],
+                                                        stream=True, stream_options={"include_usage": True, "continuous_usage_stats": True}))
+    self.assertTrue(all(c.usage is not None for c in chunks))
+    self.assertEqual([c.usage.completion_tokens for c in chunks], [0, 1, 2, 2, 2])
 
   def test_multi_turn_conversation(self):
     stream = self.client.chat.completions.create(
@@ -160,13 +195,24 @@ class TestLLMServer(unittest.TestCase):
     self.assertGreater(len(contents), 0)
 
   def test_interrupted_stream_logs_tokens(self):
-    with patch.object(self.mock_model, "generate", side_effect=lambda ids, **kwargs: iter([300, 301, 999])), \
-         patch("tinygrad.llm.serve.stderr_log") as log, patch("tinygrad.llm.serve.colored", side_effect=lambda text, color: text) as color:
-      stream = self.server.RequestHandlerClass.run_model(Mock(server=self.server), [200, 201, 202], "test")
+    gate, client_disconnected, interrupted = threading.Event(), threading.Event(), threading.Event()
+    def slow_generate(ids, **kwargs):
+      yield 300
+      gate.wait(2)
+      yield 301
+    def log(s):
+      if "total:" in s: interrupted.set()
+    with patch.object(self.mock_model, "generate", side_effect=slow_generate), \
+         patch("tinygrad.llm.serve.stderr_log", side_effect=log) as log_mock, \
+         patch("tinygrad.llm.serve.colored", side_effect=lambda text, color: text) as color:
+      req = Request([200, 201, 202], client_disconnected.is_set)
+      stream = self.server.RequestHandlerClass.run_model(Mock(server=self.server), req, "test")
       next(stream)
       next(stream)
-      stream.close()
-    interrupt = log.call_args.args[0]
+      client_disconnected.set()
+      gate.set()
+      self.assertTrue(interrupted.wait(2))
+    interrupt = log_mock.call_args.args[0]
     self.assertFalse(interrupt.startswith("\n"))
     self.assertTrue(interrupt.endswith("\n"))
     self.assertIn("gen:", interrupt)
@@ -182,11 +228,12 @@ class TestLLMServer(unittest.TestCase):
     source.close.assert_called_once()
 
   def test_non_streaming(self):
-    resp = self.client.chat.completions.create(
-      model="test-model",
-      messages=[{"role": "user", "content": "Hello"}],
-      stream=False
-    )
+    with patch.object(self.mock_model, "get_start_pos", return_value=2):
+      resp = self.client.chat.completions.create(
+        model="test-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=False
+      )
 
     self.assertTrue(resp.id.startswith("chatcmpl-"))
     self.assertEqual(resp.object, "chat.completion")
@@ -199,6 +246,7 @@ class TestLLMServer(unittest.TestCase):
     self.assertIsNotNone(resp.usage)
     self.assertIsNotNone(resp.usage.prompt_tokens)
     self.assertIsNotNone(resp.usage.completion_tokens)
+    self.assertEqual(resp.usage.prompt_tokens_details.cached_tokens, 2)
 
   def test_context_length_error(self):
     from openai import BadRequestError
@@ -237,6 +285,85 @@ class TestLLMServer(unittest.TestCase):
     self.assertEqual(len(data["data"]), 1)
     self.assertEqual(data["data"][0]["id"], "test-model")
     self.assertEqual(data["data"][0]["object"], "model")
+
+  def test_concurrent_requests(self):
+    # the server accepts and tokenizes a second request while the first is generating, but the inference loop runs them one at a time
+    gate, generating, encoded, calls = threading.Event(), threading.Event(), threading.Event(), []
+    def gated_generate(ids, **kwargs):
+      calls.append(ids)
+      generating.set()
+      if len(calls) == 1: gate.wait(5)
+      yield from (300, 999)
+    def encode(text):
+      if generating.is_set(): encoded.set()
+      return [200, 201, 202]
+    results: dict[str, str] = {}
+    def chat(prompt):
+      resp = self.client.chat.completions.create(model="test", messages=[{"role":"user", "content":prompt}])
+      results[prompt] = resp.choices[0].message.content
+    first, second = (threading.Thread(target=chat, args=(p,)) for p in ("first", "second"))
+    with patch.object(self.mock_model, "generate", side_effect=gated_generate), patch.object(self.mock_tok, "encode", side_effect=encode):
+      first.start()
+      try:
+        self.assertTrue(generating.wait(2))
+        second.start()
+        self.assertTrue(encoded.wait(2))
+        self.assertEqual(len(calls), 1)
+      finally: gate.set()  # release the shared inference thread even if an assertion above fails, so later tests don't queue behind it
+      first.join(5)
+      second.join(5)
+    self.assertEqual(results, {"first":"Hello", "second":"Hello"})
+
+  def test_client_disconnect_stops_generation(self):
+    # once the client's socket closes, generate() must stop at its disconnect check instead of running the model to the end
+    client, server = socket.socketpair()
+    self.addCleanup(server.close)
+    client_closed, tokens_generated = threading.Event(), []
+    def generate(ids, **kwargs):
+      for token in range(300, 310):
+        tokens_generated.append(token)
+        yield token
+        client_closed.wait(5)
+    with patch.object(self.mock_model, "generate", side_effect=generate):
+      req = Request([200, 201, 202], lambda: disconnected(server))
+      stream = self.server.RequestHandlerClass.run_model(Mock(server=self.server), req, "test")
+      next(stream)
+      next(stream)
+      client.close()
+      client_closed.set()
+      self.assertIsNone(req.out.get(timeout=2))
+    self.assertEqual(tokens_generated, [300, 301])
+
+  def test_disconnected_while_queued(self):
+    # a request whose client went away while it was still queued must not reach the model
+    req = Request([200, 201, 202], lambda: True)
+    with patch.object(self.mock_model, "generate") as generate:
+      self.server.waiting.put(req)
+      self.assertIsNone(req.out.get(timeout=2))
+    generate.assert_not_called()
+
+  def test_model_generation_failure(self):
+    from openai import APIError, InternalServerError
+    def failing_generate(ids, **kwargs):
+      yield 300
+      raise RuntimeError("fake generate error")
+    client = self.client.with_options(max_retries=0)  # the default client retries 500s, which would just rerun the failure
+    with patch.object(self.mock_model, "generate", side_effect=failing_generate):
+      # non-streaming: a 500 instead of a 200 with finish_reason "stop"
+      with self.assertRaises(InternalServerError):
+        client.chat.completions.create(model="test", messages=[{"role":"user","content":"Hello"}])
+      # streaming: the client raises on the error chunk instead of returning the partial text
+      with self.assertRaises(APIError):
+        for _ in client.chat.completions.create(model="test", messages=[{"role":"user","content":"Hello"}], stream=True): pass
+
+  def test_generate_runs_on_serving_thread(self):
+    threads = []
+    def generate(ids, **kwargs):
+      threads.append(threading.current_thread())
+      yield from (300, 999)
+    with patch.object(self.mock_model, "generate", side_effect=generate):
+      self.client.chat.completions.create(model="test-model", messages=[{"role":"user","content":"Hello"}])
+    self.assertEqual(threads, [self.server_thread])
 
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""
@@ -363,6 +490,21 @@ class TestLLMToolCalls(unittest.TestCase):
     self.assertEqual([(tc.function.name, json.loads(tc.function.arguments)) for tc in calls], [('read', {'x"y':'\n</tool_call>\n', 'n':3})])
     self.assertEqual(chunks[-1].choices[0].finish_reason, 'tool_calls')
 
+  def test_dsml_tool_call(self):
+    # V3.2 calls the block function_calls, V4.1 calls it calls and puts a space after each DSML token
+    for block, dsml in (("function_calls", DSML), ("tool_calls", DSML), ("calls", DSML + " ")):
+      with self.subTest(block=block):
+        self.set_output(('a\n\n<|DSML|tool_calls>\n<|DSML|invoke name="read">\n<|DSML|parameter name="path" string="true">3</|DSML|parameter>\n'
+          '<|DSML|parameter name="n" string="false">3</|DSML|parameter>\n</|DSML|invoke>\n'
+          '<|DSML|invoke name="ping">\n</|DSML|invoke>\n</|DSML|tool_calls>').replace('tool_calls', block).replace('|DSML|', dsml))
+        with patch.object(self.mock_tok, "_special_tokens", {DSML: 0}):
+          chunks = list(self.client.chat.completions.create(model="tool-model", messages=[{"role":"user", "content":"hi"}], tools=self.tools(),
+                                                           stream=True))
+        self.assertEqual(''.join(c.choices[0].delta.content or '' for c in chunks if c.choices), 'a')
+        calls = [tc for c in chunks if c.choices for tc in c.choices[0].delta.tool_calls or []]
+        self.assertEqual([(tc.function.name, json.loads(tc.function.arguments)) for tc in calls], [('read', {'path':'3', 'n':3}), ('ping', {})])
+        self.assertEqual(chunks[-1].choices[0].finish_reason, 'tool_calls')
+
 class TestTransformerGenerate(unittest.TestCase):
   def test_warmup(self):
     model, calls = Transformer(TEST_CONFIG), []
@@ -376,6 +518,47 @@ class TestTransformerGenerate(unittest.TestCase):
     router = StreamRouter({}, reasoning=True)
     self.assertEqual(list(router.route("reasoning</think>answer")),
                      [("reasoning_content", "reasoning"), ("content", "answer")])
+
+  def test_inkling_output(self):
+    def msg(kind, body, name=''): return f'<|message_model|>{name}<|content_{kind}|>{body}<|end_message|>'
+    calls = msg('invoke_tool_json', '{"name":"read","args":{"n":3}}', 'read') + msg('invoke_tool_json', '{"name":"ls","args":{}}', 'ls')
+    output = msg('thinking', 'a') + msg('text', 'b') + msg('text', 'c') + msg('thinking', 'd') + msg('text', 'e') + calls
+    router = StreamRouter({"<|content_invoke_tool_json|>": 0})
+    deltas = [d for ch in output for d in router.route(ch)] + list(router.route("", final=True))
+    self.assertEqual(''.join(t for f, t in deltas if f == 'reasoning_content'), 'ad')
+    self.assertEqual(''.join(t for f, t in deltas if f == 'content'), 'bce')
+    self.assertEqual([parse_tool_call(m.group(1)) for m in re.finditer(router.call, router.buf, re.DOTALL)], [('read', {'n':3}), ('ls', {})])
+
+  def test_muse_glimmer_output(self):
+    def msg(to, body): return f'<|start|>assistant to={to}<|message|>{body}<|eom|>'
+    def atem(name, params=''): return f'<atem:function_calls>\n<atem:invoke name="{name}">\n{params}</atem:invoke>\n</atem:function_calls>'
+    fake = atem('wrong')
+    read = atem('read', '<atem:parameter name="path">a.py</atem:parameter>\n<atem:parameter name="n">3</atem:parameter>\n'
+                        '<atem:parameter name="a&quot;b">x\ny\n</atem:parameter>\n')
+    output = f' to=self<|message|>plan {fake}<|eom|>' + msg('commentary', 'Checking.') + msg('read', read) + msg('ls', atem('ls'))
+    router = StreamRouter({"<|eom|>": 0})
+    deltas = [d for ch in output for d in router.route(ch)] + list(router.route("", final=True))
+    self.assertEqual(''.join(t for f, t in deltas if f == 'reasoning_content'), f'plan {fake}')
+    self.assertEqual(''.join(t for f, t in deltas if f == 'content'), 'Checking.')
+    self.assertEqual([parse_tool_call(m.group(1)) for m in re.finditer(router.call, router.buf, re.DOTALL)],
+                     [('read', {'path':'a.py', 'n':3, 'a"b':'x\ny\n'}), ('ls', {})])
+    self.assertIsNone(parse_tool_call(
+      '<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a</atem:invoke></atem:function_calls>'))
+    router = StreamRouter({"<|eom|>": 0})
+    deltas = [d for ch in ' to=self<|message|>think<|eom|>\n<|start|>assistant to=user<|message|>answer' for d in router.route(ch)]
+    deltas += list(router.route("", final=True))
+    self.assertEqual((''.join(t for f, t in deltas if f == 'reasoning_content'), ''.join(t for f, t in deltas if f == 'content')),
+                     ('think', 'answer'))
+    for text in ('plain text', 'hello <atem:function_calls> here', 'use <|message|> as delimiter'):
+      router = StreamRouter({"<|eom|>": 0})
+      deltas = [d for ch in text for d in router.route(ch)] + list(router.route("", final=True))
+      self.assertEqual(''.join(t for f, t in deltas if f == 'content'), text)
+    # truncated ATEM call still matches router.call so run_model preserves it as raw content instead of dropping it
+    truncated = '<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a'
+    router = StreamRouter({"<|eom|>": 0})
+    deltas = [d for ch in f' to=read<|message|>{truncated}' for d in router.route(ch)] + list(router.route("", final=True))
+    self.assertEqual((deltas, [m.group(1) for m in re.finditer(router.call, router.buf, re.DOTALL)]), ([], [truncated]))
+    self.assertIsNone(parse_tool_call(truncated))
 
 if __name__ == '__main__':
   unittest.main()

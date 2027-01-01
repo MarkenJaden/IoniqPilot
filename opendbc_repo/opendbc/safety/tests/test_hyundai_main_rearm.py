@@ -1,4 +1,4 @@
-import unittest
+from types import SimpleNamespace
 
 import pytest
 
@@ -6,12 +6,6 @@ from opendbc.can import CANPacker
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.safety.tests import test_hyundai_classic_long_aol as classic_fixture
-
-
-class _ClassicSources(unittest.TestCase):
-  setUp = classic_fixture.TestHyundaiClassicLongAol.setUp
-  feed = classic_fixture.TestHyundaiClassicLongAol.feed
-  rx = classic_fixture.TestHyundaiClassicLongAol.rx
 
 
 class Sources:
@@ -22,13 +16,14 @@ class Sources:
     self.counter = 0
     self.next_health_tick = 1_000_000
     if profile == 'elantra':
-      self.classic = _ClassicSources(methodName='runTest')
+      self.classic = classic_fixture.ClassicLongAolFixture(methodName='runTest')
       self.classic.setUp()
       word, model = 0x800E, CarParams.SafetyModel.hyundai
       self.packer = self.classic.packer
     else:
       self.classic = None
-      word, model = (0x5495 if profile == 'pe' else 0x5C95), CarParams.SafetyModel.hyundaiCanfd
+      word = {'pe': 0x5495, 'wind': 0x7895}.get(profile, 0x5C95)
+      model = CarParams.SafetyModel.hyundaiCanfd
       self.packer = CANPacker('hyundai_canfd_generated')
     self.safety.init_tests()
     self.safety.set_alternative_experience(0)
@@ -39,7 +34,7 @@ class Sources:
     address, data, _ = self.packer.make_can_msg(name, bus, values)
     return libsafety_py.make_CANPacket(address, bus, data)
 
-  def frame(self, button=0, *, adaptive=False, normal=False, require_admission=True):
+  def frame(self, button=0, *, adaptive=False, normal=False, gas=0, brake=False, require_admission=True):
     if self.classic is not None:
       assert not normal
       self.classic.feed(word=0x800E, button=button, main=adaptive)
@@ -48,8 +43,8 @@ class Sources:
       self.counter += 1
       self.safety.set_timer(self.now)
       entries = (
-        ('ACCELERATOR', {'GEAR': 5}),
-        ('TCS', {'DriverBraking': 0}),
+        ('ACCELERATOR', {'GEAR': 5, 'ACCELERATOR_PEDAL': gas}),
+        ('TCS', {'DriverBraking': int(brake)}),
         ('WHEEL_SPEEDS', dict.fromkeys(('WHL_SpdFLVal', 'WHL_SpdFRVal', 'WHL_SpdRLVal', 'WHL_SpdRRVal'), 40.)),
         ('MDPS', {'MDPS_EstStrAnglVal': 0., 'MDPS_ADAS_AciFltSig_Lv2': 0,
                   'MDPS_StrTqSnsrVal': 0., 'MDPS_OutTqVal': 0.}),
@@ -86,6 +81,17 @@ class Sources:
       return self.packer.make_can_msg_safety('SCC12', 0, {'aReqRaw': .1, 'aReqValue': .1})
     return self.packet('LFA_ALT', 1, {'ADAS_ActvACISta': 0, 'ADAS_ActvACILvl2Sta': 2,
                                     'ADAS_StrAnglReqVal': .1, 'ADAS_ACIAnglTqRedcGainVal': 0})
+
+
+def warm(profile):
+  source = Sources(profile)
+  for _ in range(6):
+    source.frame()
+  return source
+
+
+def allowed(source):
+  return bool(source.safety.get_controls_allowed())
 
 
 class TestHkgMainDebug:
@@ -137,6 +143,138 @@ class TestHkgMainDebug:
     source.frame(button)
     source.frame()
     assert source.safety.get_controls_allowed()
+
+  def test_main_release_that_turns_main_on_enters_controls(self):
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame(adaptive=True)
+    assert not allowed(source)
+    source.frame()
+    assert allowed(source)
+    assert source.safety.safety_tx_hook(source.active_command())
+
+  @pytest.mark.parametrize('profile', ['pe', 'ev9', 'elantra'])
+  def test_other_profiles_do_not_enter_on_main_release(self, profile):
+    source = warm(profile)
+    source.frame(adaptive=True)
+    source.frame()
+    assert not allowed(source)
+
+  @pytest.mark.parametrize('button', [1, 2, 4])
+  def test_main_with_other_button_held_does_not_enter(self, button):
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame(button, adaptive=True)
+    source.frame()
+    assert not allowed(source)
+
+  def test_main_with_normal_main_does_not_enter(self):
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame(adaptive=True, normal=True)
+    source.frame()
+    assert not allowed(source)
+
+  def test_second_press_turns_main_off_and_disallows(self):
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame()
+    assert allowed(source)
+    source.frame(adaptive=True)
+    assert not allowed(source)
+    source.frame()
+    assert not allowed(source)
+    source.frame(adaptive=True)
+    source.frame()
+    assert allowed(source)
+
+  def test_cancel_and_set_still_work(self):
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame()
+    source.frame(4)
+    assert not allowed(source)
+    source.frame()
+    assert not allowed(source)
+    source.frame(2)
+    source.frame()
+    assert allowed(source)
+
+  def test_set_without_main_still_follows_withdraw_policy(self):
+    source = warm('wind')
+    source.frame(2)
+    source.frame()
+    assert allowed(source)
+
+  @pytest.mark.parametrize('override', [True, False])
+  def test_wind_gas_override_keeps_controls(self, override):
+    from opendbc.car.hyundai.ioniq5pe_long_sender import create_ccnc_acc_control
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame()
+    assert allowed(source)
+    can = SimpleNamespace(ECAN=1)
+    for i in range(50):
+      source.frame(gas=50)
+      assert source.safety.get_gas_pressed_prev()
+      address, data, bus = create_ccnc_acc_control(source.packer, can, override, 0., False, False, override, 20., 1,
+                                                   0., 0., False, 10.)
+      assert source.safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data))
+      assert allowed(source) == (override or i < 9)
+
+  def test_wind_pause_resume_cancels_engaged_and_resumes_disengaged(self):
+    source = warm('wind')
+    source.frame(adaptive=True)
+    source.frame()
+    assert allowed(source)
+    for _ in range(3):
+      source.frame(4)
+      assert not allowed(source)
+    source.frame()
+    source.frame()
+    assert not allowed(source)
+    source.frame(4)
+    assert not allowed(source)
+    source.frame()
+    assert allowed(source)
+
+  @pytest.mark.parametrize('values', [{'adaptive': True}, {'normal': True}])
+  def test_wind_pause_resume_needs_main_on_and_clean_press(self, values):
+    source = warm('wind')
+    source.frame(4)
+    source.frame()
+    assert not allowed(source)
+    source.frame(adaptive=True)
+    source.frame()
+    assert allowed(source)
+    source.frame(4)
+    source.frame()
+    assert not allowed(source)
+    source.frame(4, **values)
+    source.frame(4)
+    source.frame()
+    assert not allowed(source)
+
+  @pytest.mark.parametrize('profile', ['pe', 'ev9', 'elantra'])
+  def test_pause_resume_never_resumes_other_profiles(self, profile):
+    source = Sources(profile)
+    source.ready()
+    source.frame(4)
+    source.frame()
+    source.frame(4)
+    source.frame()
+    assert not allowed(source)
+
+  @pytest.mark.parametrize('profile', ['wind', 'pe', 'ev9'])
+  def test_steering_under_gas_only_for_wind(self, profile):
+    source = Sources(profile)
+    source.ready()
+    for _ in range(3):
+      source.frame(gas=50)
+      assert allowed(source)
+      assert source.safety.safety_tx_hook(source.active_command()) == (profile == 'wind')
+    source.frame(gas=50, brake=True)
+    assert not source.safety.safety_tx_hook(source.active_command())
 
 
 class TestHkgMainRelease:

@@ -4,9 +4,36 @@
 
 [dirwin31](https://github.com/dirwin31/StarPilotAndroid) developed the Android companion and contributed StarPort setup, wireless adapter compatibility, connectivity fixes and diagnostics ([PR #273](https://github.com/StarPilotHQ/StarPilot/pull/273)). [natehuby76](https://github.com/natehuby76/StarPilotBT) developed the iOS companion and contributed Galaxy Bluetooth pairing, local Wi-Fi discovery and UI fixes, including the C4 menu reset ([PR #246](https://github.com/StarPilotHQ/StarPilot/pull/246)). Their work helped make phone integration and everyday use more reliable. The apps are maintained separately under their respective licenses.
 
+## Toyota dashboard distance sync
+
+Thanks to **wasabikoi** for demonstrating and proposing Toyota dashboard distance sync on the RAV4 Prime. StarPilot's implementation adapts the mapping in [phanja's cobpilots commit](https://github.com/phanja/cobpilots/commit/ded0927fda23c73261bca4e85bead21bd5086a7d).
+
+## GWM Haval H6 GT from Alexandre Sato's port
+
+GWM Haval H6 GT support originates with **Alexandre Sato** (`AlexandreSato`,
+<sato_alexandre@hotmail.com>), who reverse engineered the car and wrote the port directly against
+upstream openpilot. His own device commits appear as `Comma Device <device@comma.ai>`. The port
+began in [alexandresato/openpilot, `port_gwm_haval_h6`](https://github.com/alexandresato/openpilot/tree/port_gwm_haval_h6)
+at `selfdrive/car/gwm/` - earliest commits `897876495` ("use Toyota Corolla TSS2 as a base",
+2024-06-29) and `6d82c406b` ("init from scratch", 2024-07-06) - and moved to
+[alexandresato/opendbc, `port_gwm_haval_h6`](https://github.com/alexandresato/opendbc/tree/port_gwm_haval_h6)
+in `5433e24bf` ("move GWM to opendbc", 2024-08-18). Both repositories are MIT-licensed forks of
+`commaai/openpilot` and `commaai/opendbc`. The CAN layout, the CRC-8/0x1D helper, the
+`gwm_basic_chksum_for_0x12B` routine, the DBC and the longitudinal gas/brake command structure are
+his work. He does not maintain or endorse StarPilot or this adaptation.
+
+The port reached here through gustavoclimaco's forks: `gustavoclimaco/opendbc` (`2d46e5224`) into
+`gustavoclimaco/sunnypilot`, then `gustavoclimaco/frogpilot` (`ford-gwm-2026`, `6e9c010c`), where it
+was tuned and road-validated on that vehicle. Deviations from Sato's original: the longitudinal gas
+map is a line through zero rather than a `[0.25, 1]` deadzone; a Stop & Go resume pulse on
+`AP_ENABLE_COMMAND`, since the car has no native Stop & Go; separate `main_on` / `acc_enabled`
+latches so the brake drops ACC without dropping lateral; rolling counters wrap at 15 to match the
+stock streams measured on the bus; and a 253 steer torque cap set by where the EPS latches a
+permanent fault.
+
 ## Jetlink external inference
 
-The comma-side Jetlink client and USB transport in `jetlink_repo` are by Zeph Leggett and the [Jetlink contributors](https://github.com/zoompilot/jetlink). They are vendored from revision `9cfde98eec1d7cc714d800504944cf1a3944513d` under the MIT license, retained in [jetlink_repo/LICENSE](jetlink_repo/LICENSE). StarPilot's adapter (`openpilot/starpilot/models/jetlink_adapter.py`) builds on Jetlink's openpilot layer and owns its param names, Always On Lateral rule, model runner reset, settings and alerts. Companion applications and inference servers remain distributed by Jetlink.
+The comma-side Jetlink client and USB transport in `jetlink_repo` are by Zeph Leggett and the [Jetlink contributors](https://github.com/zoompilot/jetlink). They are vendored from revision `d9391c45ef8fe5bf40d03c719ff77e7c85d75c9f` under the MIT license, retained in [jetlink_repo/LICENSE](jetlink_repo/LICENSE). StarPilot's adapter (`openpilot/starpilot/models/jetlink_adapter.py`) builds on Jetlink's openpilot layer and owns its param names, Always On Lateral rule, model runner reset, settings and alerts. Companion applications and inference servers remain distributed by Jetlink.
 
 ## MRR35 Hyundai angle and radar
 
@@ -24,7 +51,7 @@ The radar interface preserves that attribution while adapting to the current int
 
 ## RAV4 Continental ARS510 receiver
 
-The optional ACC-target and fused-track receivers and DBC preserve firestar5683's Dom integration from `b220a37f4bd119e402225a7aa16a7cd84878d0af` (Sea Turtles, 2026-10-13) and its ARS510 source attribution to ds-sebastian/ars510-radar `fb5b29c2b5999f34afeb6f7ac494a73949d66c67`, copyright 2026 ARS510 radar contributors. The complete MIT permission and warranty notice is retained in THIRD_PARTY_NOTICES.md. Startup/settings ownership is adapted to the current StarPilot architecture; no original firmware binaries or safety permissions are copied.
+The ACC-target receiver and DBC preserve firestar5683's Dom integration from `b220a37f4bd119e402225a7aa16a7cd84878d0af` (Sea Turtles, 2026-10-13) and its ARS510 source attribution to ds-sebastian/ars510-radar `fb5b29c2b5999f34afeb6f7ac494a73949d66c67`, copyright 2026 ARS510 radar contributors. The DBC is the one in commaai/opendbc#3860 (ds-sebastian/opendbc `ddcc0b07d1759c96a1d208ae1db13ad91ce23435`). The complete MIT permission and warranty notice is retained in THIRD_PARTY_NOTICES.md. Startup/settings ownership is adapted to the current StarPilot architecture; no original firmware binaries or safety permissions are copied.
 
 ## Spotify Bluetooth output
 
@@ -49,3 +76,13 @@ The explicit StarPilot [jacobw Subaru adapter](opendbc_repo/opendbc/car/subaru/J
 The previous optional StarPilot Controller, formerly in `openpilot/starpilot/car/ford/starpilot_tuning.py`, restored demand tuning from StarPilot `8da0c9d916^`, descended from BluePilot bp-7.0 `e1d051d7ba270261b4455068bd68f1a58db15a4a` through StarPilot `2efe6017bfe14cee4807833e05f9a7f6ba255cdb`. Contributors to that lineage include Alan Polk, John Christman, Jacob Neulight, tonesto7 and Haibin Wen. The current protocol adapter is maintained by StarPilot separately from the pinned BluePilot library; this attribution does not imply BluePilot maintains or endorses the adapted tune.
 
 The current StarPilot Controller replaces that historical curvature-primary tune with a separately maintained adaptation of BluePilot v0.2.1's angle strategy (`2b9dc6cc784faac47a1885d0bda0561f7b76f74d`, `core/lateral_angle_ext.py`). Alan Polk is the principal controller author; John Christman contributed angle-mode anti-stall work, Jacob Neulight the pinion/shadow measurement, Nathan Ingraham and Praeuner high-speed damping, and other contributors are retained in the pinned library's `CREDITS.md`. StarPilot adds bounded small-signal conditioning ahead of the unchanged angle limit chain. This adaptation is not maintained or endorsed by BluePilot; the pinned library and its imported hooks are unchanged.
+
+## Uniden radar detector link
+
+The Uniden detector link builds on **inauner's** earlier Uniden R4/R8/R9 work in [inauner/StarPilot, uniden](https://github.com/inauner/StarPilot/tree/c4b694b2ac8742ddec44123d53f1f84d2990b47e) (`uniden_protocol.py`, `uniden_r4.py`, `uniden_radar_d.py`, the Galaxy Uniden panel and the radar alert banner), which established the detector's BLE alert flow and the Galaxy/UI integration approach. This branch's monitor, transport, widgets and tests are a separate implementation on the current StarPilot Bluetooth owner; the experimental settings and speed-limit slowdown logic are not included. The alert parser and command framing are based on AegisX86/UnidenR8wlink (see THIRD_PARTY_NOTICES.md).
+
+## Volvo V40 (C1) longitudinal and stop-and-go
+
+The 2013-2019 Volvo V40 (C1 platform) support builds on the original dragonpilot V40 port by **chiachunli08**, adapted from [dragonpilot commit `773dce50`](https://github.com/dragonpilot/dragonpilot/commit/773dce507082d931236b64dca8024dce9625446f) for the C1 CAN layout, fingerprints and base CarState/CarController (recorded in `opendbc_repo/opendbc/car/volvo/values.py`). The longitudinal and Always-On-Lateral design was validated against StarPilot's Volvo V60 (EUCD) integration - the "StarPilot P3 EUCD" Volvo work by **[leomonde](https://github.com/leomonde)** - whose signal map and lead handling this port cross-checks. The EUCD line itself adapts sunnypilot's `volvo_oplong` port, as noted in the same `values.py` header.
+
+The C1 openpilot-longitudinal and hands-off stop-and-go work in this PR - the `volvo_c1` panda safety mode, the C1 CarController longitudinal/stop/hold/launch stack, the Always-On-Lateral C1 steering fix, and the Alpha Longitudinal, Resume Assist and Auto Brake Hold integration - is by **[mkd808](https://github.com/mkd808)**. It is a community port and is not maintained or endorsed by chiachunli08, leomonde, dragonpilot or sunnypilot. It is not certified to any standard.

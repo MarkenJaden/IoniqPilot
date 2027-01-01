@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 
+from openpilot.common.scalar_clip import clip_float64
+
 from opendbc.car import structs
 from opendbc.car.gm.values import CAR
 from opendbc.car.lateral import get_friction
@@ -17,6 +19,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.pid import PIDController
 from openpilot.starpilot.lateral import bolt_shaping as shaping
 from openpilot.starpilot.lateral.torque_shaping import (
+  predicted_setpoint,
   FF_ROLL_OFFSET_FADE_BP,
   FF_ROLL_OFFSET_FADE_V,
   JERK_GAIN,
@@ -27,8 +30,7 @@ from openpilot.starpilot.lateral.torque_shaping import (
   LP_FILTER_CUTOFF_HZ,
   MAX_LAT_JERK_UP,
   MIN_SPEED,
-  UNWIND_D_DES_THRESHOLD,
-  UNWIND_LAT_ACCEL_NEAR_ZERO,
+  is_unwinding,
   center_chatter_friction_jerk_deadzone,
 )
 
@@ -127,16 +129,20 @@ class BoltTorquePolicy:
     delay_frames = int(np.clip(delay / self.dt, 1, self.buffer_len))
     expected = self.curvature_buffer[-delay_frames] * cs.vEgo**2
     self.curvature_buffer.append(curvature)
-    raw_jerk = np.clip((future - expected) / max(delay, self.dt), -MAX_LAT_JERK_UP, MAX_LAT_JERK_UP)
-    jerk = np.clip(self.jerk_filter.update(raw_jerk), -MAX_LAT_JERK_UP, MAX_LAT_JERK_UP)
-    setpoint = expected + jerk * delay
-    unwind = (setpoint - self.previous_setpoint) / self.dt < UNWIND_D_DES_THRESHOLD and abs(setpoint) < UNWIND_LAT_ACCEL_NEAR_ZERO
+    raw_jerk = clip_float64((future - expected) / max(delay, self.dt), -MAX_LAT_JERK_UP, MAX_LAT_JERK_UP)
+    jerk = clip_float64(self.jerk_filter.update(raw_jerk), -MAX_LAT_JERK_UP, MAX_LAT_JERK_UP)
+    setpoint = predicted_setpoint(cs, expected, future, jerk, delay)
+    unwind = is_unwinding(self.previous_setpoint, setpoint, self.dt)
     self.previous_setpoint = setpoint
-    rate = np.clip(self.measurement_filter.update((measurement - self.previous_measurement) / self.dt), -MAX_LAT_JERK_UP, MAX_LAT_JERK_UP)
+    rate = clip_float64(self.measurement_filter.update((measurement - self.previous_measurement) / self.dt), -MAX_LAT_JERK_UP, MAX_LAT_JERK_UP)
     self.previous_measurement = measurement
     lsf = (np.interp(cs.vEgo, LOW_SPEED_X, LOW_SPEED_Y) / max(cs.vEgo, MIN_SPEED)) ** 2
     kp = np.interp(cs.vEgo, parent.pid._k_p[0], parent.pid._k_p[1])
     error = (setpoint - measurement) * (1 + lsf / max(kp, 1e-3))
+    if self.generation == 2018:
+      # Limit feedback gain where right-curve corrections can overshoot and reverse.
+      right_curve = np.interp(cs.vEgo, [14.0, 17.0], [0.0, 1.0]) * np.interp(setpoint, [0.4, 0.8], [0.0, 1.0])
+      error *= 1.0 - 0.15 * right_curve
     gravity_adjusted = future - roll
     ff = gravity_adjusted - parent.torque_params.latAccelOffset * fade
     ff *= np.interp(ff, [-0.05, 0.0, 0.05], [self.ff_negative, 1.0, self.ff_positive])

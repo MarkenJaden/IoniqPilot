@@ -127,7 +127,7 @@ for (const status of [409, 503, 400]) {
 const timeout = fixture(); timeout.feed.start(); await timeout.reply(0); timeout.feed.update(0, { key: BOOKMARK })
 const expire = timeout.timers.get(timeout.feed.timer); expire()
 assert.equal(timeout.requests[1].options.signal.aborted, true)
-assert.match(timeout.updates.at(-1).error, /Reload to check/)
+assert.match(timeout.updates.at(-1).error, /Checking saved Quick Select automatically/)
 await timeout.reply(1); assert.equal(timeout.feed.needsReload, true)
 const retired = fixture(); retired.feed.start(); retired.feed.stop(); await retired.reply(0)
 assert.equal(retired.feed.data, null)
@@ -153,8 +153,20 @@ assert.equal(racing.updates.at(-1).data.slots[0].enabled, false, "failed saves r
 assert.equal(racing.updates.at(-1).needsReload, true)
 const visual = SETTINGS_SECTIONS.find(({ id }) => id === "visual")
 const rows = SettingsPage.computed.visibleRows.call({ initialPage: "hub", activeSection: visual, state: { data: { page: "hub" }, query: "" } })
-assert.equal(rows.filter(({ row }) => row.page === "favorites").length, 1)
+assert.equal(rows.filter(({ row }) => row.page === "favorites").length, 0)
+assert(SettingsPage.computed.controlTools.call({ controlCategory: { tools: ['/controls/page/favorites'] }, tools: [],
+  state: { pageLevels: {} }, advancedMode: false }).some(tool => tool.path === '/controls/page/favorites'))
 const host = { state: {}, feed: { stop() {}, load() { assert.fail("Favorites is not a generic settings page") }, start() {} } }
 SettingsPage.methods.open.call(host, "favorites"); assert.equal(host.state.favoritesOpen, true)
 SettingsPage.methods.closeFavorites.call(host); assert.equal(host.state.section, "visual")
+host.feed.page = "wheel"
+host.feed.start = (page) => assert.equal(page, "wheel")
+SettingsPage.methods.open.call(host, "favorites")
+SettingsPage.methods.closeFavorites.call(host)
+assert.equal(host.state.favoritesOpen, false)
+const shortcuts = { ...snapshot(), options: Array.from({length: 48}, (_, i) => ({
+  key: "zerog:" + i, section: "ZeroG", label: "Command " + i, kind: "action"
+})) }
+assert(validFavorites(shortcuts))
+assert(FavoritesPage.computed.groups.call({ state: {data: shortcuts} }).includes("ZeroG"))
 console.log("Favorites: speed save/readback/validation, exact slot edits, legacy preservation, no activation, races/errors/timeouts/auth, modern switch and Visual navigation passed")

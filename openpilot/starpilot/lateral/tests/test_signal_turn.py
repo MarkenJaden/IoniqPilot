@@ -11,7 +11,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.starpilot.lateral.lane_change_preferences import KEY, LaneChangePolicy, to_value
 from openpilot.starpilot.lateral.lane_change_smoothing import LaneChangeSmoother, limit_rate
-from openpilot.starpilot.lateral.signal_turn import SignalTurnEvidence
+from openpilot.starpilot.lateral.signal_turn import CONFIRM_NS, SignalTurnEvidence, forecast_turn, slowing_signal
 from openpilot.starpilot.lateral.turn_initiation_preferences import KEY as TURN_INITIATION_KEY
 from openpilot.starpilot.navigation.intent import TurnIntent
 
@@ -33,10 +33,23 @@ def frame(tick, direction=-1):
   car = structs.CarState.new_message(vEgo=12., aEgo=-1., canValid=True, gearShifter='drive',
                                      leftBlinker=direction == -1, rightBlinker=direction == 1)
   sm = SM(carState=car, carControl=NS(latActive=True), deviceState=NS(started=True, startedMonoTime=DRIVE),
-          longitudinalPlan=NS(shouldStop=False, modelMonoTime=now), modelV2=model)
+          longitudinalPlan=NS(shouldStop=False, speeds=[5.], modelMonoTime=now), modelV2=model)
   sm.valid, sm.alive = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
   sm.logMonoTime, sm.recv_time = dict.fromkeys(sm, now), dict.fromkeys(sm, now / 1e9)
   return sm, now, model
+
+
+def matching_forecast(owner, sm, now):
+  # Supply a matching forecast for these preference and vehicle admission tests.
+  for tick in range(3):
+    source, _, model = frame(tick, -1 if sm['carState'].leftBlinker else 1)
+    stamp = now - (2 - tick) * 50_000_000
+    source.logMonoTime = dict.fromkeys(source, stamp)
+    source.recv_time = dict.fromkeys(source, stamp / 1e9)
+    source['longitudinalPlan'].modelMonoTime = model.timestampEof = stamp
+    source['deviceState'].startedMonoTime = 1
+    owner.signal_model.observe(source, model, model_ns=stamp, now_ns=stamp, now_boot_ns=stamp, valid=True, enabled=True)
+  return patch('openpilot.starpilot.lateral.signal_turn.boottime_ns', return_value=now)
 
 
 def observe(owner, tick, direction=-1, change=None, **kwargs):
@@ -206,3 +219,138 @@ def test_forecast_never_replaces_opposite_near_curvature():
                            duration=5.777777777777778, previous=0., desired=.0015, turn_assist=True, intersection_turn=True)
   output, _ = clip_curvature(9., 0., limit_rate(9., 0., .0015, factor), 0.)
   assert output >= 0.
+
+
+@pytest.mark.parametrize('speed, acceleration', [(4.6, 0.), (8.8, -.7), (.4, 1.)])
+def test_low_speed_signal_needs_independent_matching_forecast(tmp_path, speed, acceleration):
+  params = Params(str(tmp_path))
+  params.put_bool(TURN_INITIATION_KEY, True, block=True)
+  cp = structs.CarParams.new_message(carFingerprint='TOYOTA_PRIUS', brand='toyota', steerControlType='torque')
+  cp.safetyConfigs = [structs.CarParams.SafetyConfig.new_message(safetyModel='toyota')]
+  owner = TurnIntent(params, cp)
+  owner.guidance.sample(BASE - 1)
+  for tick in range(20):
+    sm, now, model = frame(tick, -1 if tick < 6 else 1)
+    sm['carState'].vEgo, sm['carState'].aEgo = speed, acceleration
+    model.meta.desireState = list(model.meta.desirePrediction)[:8]
+    if tick < 2 or 6 <= tick < 10 or tick == 13:
+      model.meta.desirePrediction = forecast(log.Desire.turnLeft, .05)
+    with patch('openpilot.starpilot.lateral.signal_turn.boottime_ns', return_value=now + OFFSET):
+      selected = owner.select(sm, now, log.Desire.none, supported=True, model_stop=False)
+    expected = {5: log.Desire.turnLeft, 13: log.Desire.turnRight}.get(tick, log.Desire.none)
+    assert selected == expected
+    owner.signal_model.observe(sm, model, model_ns=now, now_ns=now, now_boot_ns=now + OFFSET, valid=True, enabled=True)
+
+
+def test_signal_waits_for_stop_then_fresh_departure_forecast(tmp_path):
+  params = Params(str(tmp_path))
+  params.put_bool(TURN_INITIATION_KEY, True, block=True)
+  cp = structs.CarParams.new_message(carFingerprint='TOYOTA_PRIUS', brand='toyota', steerControlType='torque')
+  cp.safetyConfigs = [structs.CarParams.SafetyConfig.new_message(safetyModel='toyota')]
+  owner = TurnIntent(params, cp)
+  owner.guidance.sample(BASE - 1)
+  for tick in range(13):
+    sm, now, model = frame(tick, 1)
+    car, plan = sm['carState'], sm['longitudinalPlan']
+    car.vEgo = 6.4 if tick < 8 else 0. if tick == 8 else .7
+    car.standstill = tick == 8
+    car.aEgo = -.8 if tick < 8 else 1.
+    plan.speeds = [6.4, 1.6] if tick < 8 else [.7, 2.]
+    if tick == 4:
+      plan.speeds = []
+    if tick == 5:
+      plan.speeds = [float('nan')]
+    plan.shouldStop = tick in (6, 8)
+    with patch('openpilot.starpilot.lateral.signal_turn.boottime_ns', return_value=now + OFFSET):
+      selected = owner.select(sm, now, log.Desire.none, supported=True, model_stop=False)
+    assert selected == (log.Desire.turnRight if tick == 12 else log.Desire.none)
+    owner.signal_model.observe(sm, model, model_ns=now, now_ns=now, now_boot_ns=now + OFFSET, valid=True, enabled=True)
+
+
+def test_forecast_turn_reads_the_signalled_side_at_any_horizon():
+  model = log.ModelDataV2.new_message()
+  row = [1.] + [0.] * 7
+  turning = [.4, 0., .6] + [0.] * 5
+  model.meta.desirePrediction = row * 3 + turning
+  assert forecast_turn(model, 1)
+  assert not forecast_turn(model, -1)
+  assert not forecast_turn(model, 0)
+  model.meta.desirePrediction = row * 3 + [.55, 0., .45] + [0.] * 5
+  assert not forecast_turn(model, 1)
+  model.meta.desirePrediction = forecast(log.Desire.laneChangeRight)
+  assert not forecast_turn(model, 1)
+  model.meta.desirePrediction = row * 2
+  assert not forecast_turn(model, 1)
+  assert not forecast_turn(NS(meta=NS(desirePrediction=[float('nan')] * 32)), 1)
+
+
+@pytest.mark.parametrize('speed,accel,brake,expected', [(12., -.6, False, True), (12., -.4, False, False), (12., 0., True, True),
+                                                        (14., -1., True, False), (12., float('nan'), False, False)])
+def test_slowing_signal_needs_city_speed_and_braking(speed, accel, brake, expected):
+  assert slowing_signal(NS(vEgo=speed, aEgo=accel, brakePressed=brake)) is expected
+  assert slowing_signal(NS()) is False
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('held', [True, False])
+@pytest.mark.parametrize('gate', ['clear', 'brake', 'stop', 'opposite', 'straight', 'short', 'invalid', 'crawl',
+                                  'driver', 'weak', 'stale', 'off', 'slowing', 'pause'])
+def test_rolling_signal_needs_a_matching_moving_path(tmp_path, direction, held, gate):
+  params = Params(str(tmp_path))
+  params.put_bool(TURN_INITIATION_KEY, gate != 'off', block=True)
+  cp = structs.CarParams.new_message(carFingerprint='real', brand='toyota', steerControlType='torque')
+  cp.safetyConfigs = [structs.CarParams.SafetyConfig.new_message(safetyModel='toyota')]
+  owner = TurnIntent(params, cp)
+  owner.guidance.sample(BASE - 1)
+  turn = log.Desire.turnLeft if direction == -1 else log.Desire.turnRight
+  for tick in range(4):
+    sm, now, model = frame(tick, direction)
+    cs, plan = sm['carState'], sm['longitudinalPlan']
+    cs.vEgo, cs.aEgo = (1.8, 1.) if held else (2.5, -.2)
+    if gate == 'slowing':
+      cs.aEgo = -1.
+    cs.brakePressed, cs.steeringPressed = gate == 'brake', gate == 'driver'
+    plan.speeds = [cs.vEgo, 8. if held else 2.4]
+    plan.shouldStop = gate == 'stop'
+    if gate == 'crawl':
+      plan.speeds[0] = .1
+    model.position.x = [i * (.15 if gate == 'short' else .4) for i in range(33)]
+    bend = {'straight': 0, 'opposite': -direction, 'invalid': float('nan')}.get(gate, direction)
+    model.position.y = [bend * .002 * i ** 2 for i in range(33)]
+    model.velocity.x = [cs.vEgo + i * .2 for i in range(33)]
+    if gate == 'pause':
+      model.velocity.x[10] = 0.
+    if gate == 'weak':
+      model.meta.desirePrediction = forecast(turn, .2)
+    with patch('openpilot.starpilot.lateral.signal_turn.boottime_ns', return_value=now + OFFSET):
+      selected = owner.select(sm, now, log.Desire.none, supported=True, model_stop=False, stop_ahead=held)
+    assert selected == (turn if tick == 3 and gate == 'clear' else log.Desire.none)
+    owner.signal_model.observe(sm, model, model_ns=now, now_ns=now, now_boot_ns=now + OFFSET, valid=gate != 'stale', enabled=True)
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+@pytest.mark.parametrize('block', [None, 'edge', 'lane', 'opposite', 'stop', 'weak', 'brake', 'pressed', 'pending', 'gap'])
+def test_rolling_approach_needs_continuous_evidence_and_strong_final_frame(direction, block):
+  owner = SignalTurnEvidence()
+  desire = log.Desire.turnLeft if direction < 0 else log.Desire.turnRight
+
+  def approach(sm, model):
+    car = sm['carState']
+    car.vEgo = 7.5
+    car.brakePressed = block == 'brake'
+    car.steeringPressed = block == 'pressed'
+    model.position.x = [float(i) for i in range(33)]
+    model.position.y = [direction * (.001 if block != 'opposite' else -.001) * i**2 for i in range(33)]
+    model.velocity.x = [7.5] * 32 + [0. if block == 'stop' else 7.]
+    model.laneLineProbs = [.6 if block == 'lane' else .01] * 4
+    edge = model.init('roadEdges', 2)[int(direction > 0)]
+    edge.y = [direction * (5. + (.0 if block == 'edge' else .1) * i) for i in range(33)]
+    if sm.logMonoTime['modelV2'] < BASE + CONFIRM_NS or block == 'weak':
+      model.meta.desirePrediction = forecast(desire, .65)[:8] + forecast(desire, .55)[8:]
+    if block == 'pending':
+      model.meta.laneChangeState = log.LaneChangeState.preLaneChange
+
+  assert not observe(owner, 0, direction, approach)[0]
+  if block != 'gap':
+    assert not observe(owner, 1, direction, approach)[0]
+  assert observe(owner, 2, direction, approach)[0] == (block is None)

@@ -40,6 +40,7 @@ class Drive:
       offsets=OffsetSchedule((OffsetBand(0., None, 2.),)))
     self.runtime = Runtime(settings, session_id='drive', is_metric=True)
     self.tick(target=0.)
+    assert self.runtime.state.acceptance.accepted is not None
     assert self.runtime.state.acceptance.accepted.candidate.speed_mps == 20.
     self.runtime.settings = replace(settings, acceptance=acc.Policy(confirm_lower=confirm, confirm_higher=confirm))
 
@@ -122,6 +123,24 @@ def test_each_direction_can_be_off_without_disabling_current_limit_adoption(targ
   assert crossed.acceptedSpeedLimit == target
 
 
+@pytest.mark.parametrize('target', [15., 25.])
+def test_factory_acc_adjustments_accept_the_current_road_even_with_advance_configured(target):
+  from openpilot.starpilot.car.hyundai.tests.test_stock_slc_actions import car_params
+
+  drive = Drive()
+  drive.cp = car_params(True)
+  drive.sm['carState'].gearShifter = 'drive'
+  drive.sm['carState'].cruiseState.available = True
+  drive.sm['carState'].cruiseState.enabled = True
+  drive.sm['selfdriveState'].active = True
+  before = drive.tick(target=target, distance=1.).message.slcState
+  assert not before.upcomingBoundaryId and before.acceptedSpeedLimit == 20.
+  crossed = drive.tick(current=target, target=0., way=2).message.slcState
+  assert not crossed.acceptedIsPreview and crossed.hasCeiling
+  assert crossed.acceptedMonoTime == crossed.frameMonoTime
+  assert crossed.acceptedSpeedLimit == target
+
+
 @pytest.mark.parametrize('speed,stopped', [(0., True), (0., False), (20., True)])
 def test_no_first_offer_at_standstill(speed, stopped):
   drive = Drive()
@@ -198,6 +217,7 @@ def test_reverse_and_inactive_control_do_not_start_advance():
 def test_confirmation_latches_on_slowdown_and_stop_then_times_out_once():
   drive = Drive(confirm=True)
   first = drive.tick().message.slcState
+  assert drive.runtime.advance.encounter is not None
   start = drive.runtime.advance.encounter.started_ns
   assert start is not None
   slower = drive.tick(speed=1., distance=59.).message.slcState
@@ -213,6 +233,7 @@ def test_confirmation_latches_on_slowdown_and_stop_then_times_out_once():
 def test_exact_deadline_action_wins_and_crossing_does_not_repeat(kind):
   drive = Drive(confirm=True)
   state = drive.tick().message.slcState
+  assert drive.runtime.advance.encounter is not None
   start = drive.runtime.advance.encounter.started_ns
   assert start is not None
   action = drive.action(state, kind)
@@ -227,6 +248,7 @@ def test_exact_deadline_action_wins_and_crossing_does_not_repeat(kind):
 def test_recovery_keeps_deadline_and_retires_actions_only_for_a_new_producer(producer):
   drive = Drive(confirm=True)
   first = drive.tick().message.slcState
+  assert drive.runtime.advance.encounter is not None
   start = drive.runtime.advance.encounter.started_ns
   assert start is not None
   lost = drive.tick(alive=False)
@@ -271,7 +293,9 @@ def test_source_gap_keeps_early_confirmation_actionable_and_does_not_repeat_at_t
   assert not output.message.slcState.hasPending
   assert output.result.ceiling.speed_mps == (17. if kind == 'accept' else 22.)
   encounter = drive.runtime.advance.encounter
+  assert encounter is not None
   assert (encounter.accepted_ns is not None) == (kind == 'accept')
+  assert encounter is not None
   assert encounter.declined == (kind == 'reject')
   crossed = drive.tick(current=15., target=0., way=2)
   assert not crossed.message.slcState.hasPending
@@ -286,6 +310,7 @@ def test_disengagement_cancels_early_confirmation_and_reengagement_gets_a_fresh_
   drive.sm['controlsState'].longControlState = 'off'
   inactive = drive.tick(at=start+2_000_000_000)
   assert not inactive.message.slcState.hasPending
+  assert drive.runtime.advance.encounter is not None
   assert not drive.runtime.advance.encounter.declined
   drive.sm['carControl'].enabled = drive.sm['carControl'].longActive = True
   drive.sm['selfdriveState'].enabled = True
@@ -298,6 +323,7 @@ def test_disengagement_cancels_early_confirmation_and_reengagement_gets_a_fresh_
   assert stale_action.message.slcState.hasPending
   assert drive.tick(at=restarted+9_000_000_000).message.slcState.hasPending
   assert not drive.tick(at=restarted+acc.CONFIRMATION_NS).message.slcState.hasPending
+  assert drive.runtime.advance.encounter is not None
   assert drive.runtime.advance.encounter.declined
 
 
@@ -342,6 +368,7 @@ def test_short_zone_can_qualify_exit_immediately_without_hidden_dwell():
   assert exit_offer.message.slcState.speedLimit == 15.
   assert exit_offer.message.slcState.acceptedSpeedLimit == 20.
   assert exit_offer.result.ceiling.speed_mps == 22.
+  assert drive.runtime.history_limit is not None
   assert drive.runtime.history_limit.candidate.speed_mps == 15.
   drive.runtime.reset()
   assert drive.tick(alive=False).message.slcState.acceptedSpeedLimit == 15.
@@ -391,6 +418,7 @@ def test_stale_current_adopt_cannot_cancel_or_replace_a_fresh_producer_proposal(
   assert not rejected.result.errors
   assert rejected.message.slcState.acceptedSpeedLimit == 15.
   assert rejected.message.slcState.upcomingBoundaryId == BOUNDARY
+  assert drive.runtime.advance.encounter is not None
   assert not drive.runtime.advance.encounter.disabled
 
 
@@ -465,7 +493,10 @@ def test_actual_go_fixture_qualifies_current_and_upcoming_fields_with_host_schem
   source = MapSource()
   current = source.step(frame, received=True, now_boot_ns=frame.event_mono_ns, transport_alive=True,
     drive_session='drive', car_fingerprint='car')
+  assert current.candidate is not None
   assert current.candidate.speed_mps == 20.
+  assert source.upcoming is not None
+  assert source.upcoming.observation.candidate is not None
   assert source.upcoming.observation.candidate.speed_mps == 15.
   assert source.upcoming.boundary_id == BOUNDARY and source.upcoming.way_id == 2 and source.upcoming.distance_m == 60.
 
@@ -570,6 +601,37 @@ def test_existing_settings_owner_saves_guards_and_repairs_each_timing_option(tmp
   assert request is not None and owner.apply(request)
   settings = read_params(params)
   assert settings.advance_higher_seconds == settings.advance_lower_seconds == 0 and settings.enabled
+
+
+def test_advanced_vision_minimum_is_off_by_default_and_persists(tmp_path):
+  from openpilot.starpilot.speed_limits.offset_document import MPH_TO_MPS
+  from openpilot.starpilot.speed_limits.runtime_settings import VISION_MINIMUM_KEY
+  from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
+  from openpilot.starpilot.ui.feature_settings_state import SettingLevel, row_default, row_request
+
+  params = Params(str(tmp_path))
+  params.put_bool('SpeedLimitController', True, block=True)
+  drive = Drive()
+  owner = FeatureSettingsOwner(params, lambda group: True, vehicle_fingerprint=lambda: drive.cp.carFingerprint)
+  owner.vehicle_params = lambda: drive.cp
+  owner.configuration_vehicle = lambda: True
+
+  def row():
+    return next(item for item in owner.snapshot('slc', parked=True, system_long=True, lateral_context=True,
+                                               metric=False).rows if item.key == VISION_MINIMUM_KEY)
+
+  assert row().level is SettingLevel.ADVANCED and row().available and row().value == 'Off'
+  assert read_params(params).vision_minimum_mps == 0
+  request = row_request(row(), '20 mph')
+  assert request is not None and owner.apply(request)
+  assert row().value == '20 mph'
+  assert read_params(params).vision_minimum_mps == 20 * MPH_TO_MPS
+  Path(params.get_param_path(VISION_MINIMUM_KEY)).write_bytes(b'99')
+  assert read_params(params).vision_minimum_mps == 0
+  assert read_params(params).enabled
+  request = row_default(row())
+  assert request is not None and owner.apply(request)
+  assert row().value == 'Off'
 
 
 @pytest.mark.parametrize('target', [15., 25.])
@@ -817,9 +879,11 @@ def test_early_limit_replaces_history_only_after_current_road_confirms_it():
   drive = Drive()
   early = drive.tick(target=25.).message.slcState
   assert early.acceptedSpeedLimit == 25. and early.acceptedIsPreview
+  assert drive.runtime.history_limit is not None
   assert drive.runtime.history_limit.candidate.speed_mps == 20.
   gap = drive.tick(alive=False).message.slcState
   assert gap.acceptedSpeedLimit == 25. and gap.acceptedIsPreview
+  assert drive.runtime.history_limit is not None
   assert drive.runtime.history_limit.candidate.speed_mps == 20.
   drive.runtime.reset()
   assert drive.tick(alive=False).message.slcState.acceptedSpeedLimit == 20.
@@ -827,6 +891,7 @@ def test_early_limit_replaces_history_only_after_current_road_confirms_it():
   assert drive.tick(target=25.).message.slcState.acceptedSpeedLimit == 25.
   arrived = drive.tick(current=25., way=2, target=0.).message.slcState
   assert arrived.acceptedSpeedLimit == 25. and not arrived.acceptedIsPreview
+  assert drive.runtime.history_limit is not None
   assert drive.runtime.history_limit.candidate.speed_mps == 25.
   drive.runtime.reset()
   assert drive.tick(alive=False).message.slcState.acceptedSpeedLimit == 25.

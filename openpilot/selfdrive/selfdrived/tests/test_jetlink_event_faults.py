@@ -21,6 +21,7 @@ class Sources:
              'lateralManeuverPlan', 'alertDebug', 'gpsLocationExternal')
     self.data = {name: getattr(messaging.new_message(name), name) for name in names}
     self.data['pandaStates'] = messaging.new_message('pandaStates', 0).pandaStates
+    self.services = list(self.data)
     self.frame = 2000
     self.seen = self.alive = dict.fromkeys(self.data, True)
     self.valid = dict.fromkeys(self.data, True)
@@ -66,6 +67,7 @@ def events_drive():
   drive.gps_location_service = 'gpsLocationExternal'
   drive.distance_traveled = 0.
   drive.tesla_stock_consumer = NS(binding=None)
+  drive.volvo_brake_gap = drive.volvo_stop_handoff = None
   drive.params = NS(get=lambda key: None, get_bool=lambda key: False)
   # This test isolates the real generic fault stage from vehicle button owners.
   drive._update_car_event_sample = lambda sample, previous: None
@@ -79,7 +81,7 @@ def events_drive():
 
 @pytest.mark.parametrize('fault,event', [('comm', EventName.commIssue),
   ('posenet', EventName.posenetInvalid), ('localizer', EventName.locationdTemporaryError),
-  ('can', EventName.canError), ('radar', EventName.canError), ('process', EventName.processNotRunning)])
+  ('can', EventName.canError), ('radar', EventName.radarFault), ('process', EventName.processNotRunning)])
 def test_real_selfdrived_faults_survive_jetlink_swap(fault, event):
   drive, cs = events_drive()
   with patch('openpilot.selfdrive.selfdrived.helpers.time.monotonic', return_value=100.):
@@ -97,6 +99,8 @@ def test_real_selfdrived_faults_survive_jetlink_swap(fault, event):
     elif fault == 'radar':
       drive.sm['radarState'].radarErrors.canError = True
     else:
+      # SubMaster replaces the entire reader on a new manager publication.
+      drive.sm.data['managerState'] = messaging.new_message('managerState').managerState
       drive.sm['managerState'].processes = [{'name': 'modeld', 'running': False, 'shouldBeRunning': True}]
     drive.update_events(cs)
   assert event in drive.events.names

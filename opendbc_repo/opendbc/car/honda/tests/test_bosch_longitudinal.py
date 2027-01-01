@@ -4,10 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, gen_empty_fingerprint, structs
+from opendbc.can import CANPacker
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, gen_empty_fingerprint, structs
 from opendbc.car.honda.bosch_longitudinal import BoschLongitudinal, qualified
+from opendbc.car.honda.hondacan import CanBus, create_acc_commands
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.values import CAR, CarControllerParams
+from opendbc.car.honda.values import CAR, DBC, CarControllerParams
 
 
 def owner(identity=CAR.HONDA_ACCORD):
@@ -127,3 +129,72 @@ def test_actual_configure_loads_typed_factors_without_startup_rewrite():
     learning.owner.set_factors(1.2, 0.9)
     learning.persist(18000)
     assert writes == [("HondaGasFactorParams", 1.2), ("HondaWindFactorParams", 0.9)]
+
+
+@pytest.mark.parametrize("identity,hybrid,enabled,active,accel,braking,stopping_counter,assist", (
+  (CAR.HONDA_CIVIC_2022, True, True, True, -2.60, True, 0, True),
+  (CAR.HONDA_CIVIC_2022, True, True, True, -2.74, True, 0, True),
+  (CAR.HONDA_CIVIC_2022, True, True, True, -0.3, True, 50, True),
+  (CAR.HONDA_CIVIC_2022, True, True, True, -0.1, False, 0, False),
+  (CAR.HONDA_CIVIC_2022, True, True, True, 0.4, True, 0, False),
+  (CAR.HONDA_CIVIC_2022, True, True, False, -2.6, True, 201, False),
+  (CAR.HONDA_CIVIC_2022, True, False, True, -2.6, True, 0, False),
+  (CAR.HONDA_CIVIC_2022, False, True, True, -2.6, True, 0, False),
+  (CAR.HONDA_CIVIC_2022, False, True, True, -0.3, True, 201, True),
+  (CAR.ACURA_ADX, False, True, True, -2.6, True, 0, False),
+))
+def test_radarless_civic_hybrid_brake_assist(identity, hybrid, enabled, active, accel, braking, stopping_counter, assist):
+  fingerprint = gen_empty_fingerprint()
+  if hybrid:
+    fingerprint[0][0x184] = 8
+  cp = CarInterface.get_params(identity, fingerprint, [], True, False, False)
+  packer = CANPacker(DBC[identity][Bus.pt])
+  ((address, data, bus),) = create_acc_commands(packer, CanBus(cp), enabled, active, accel, 0, stopping_counter, cp, braking=braking)
+  assert (address, bus, len(data)) == (0x1C8, 0, 8)
+  command = int.from_bytes(data[:2], 'big', signed=True) >> 4
+  assert command * 0.01 == pytest.approx(accel if active else 0)
+  assert bool(data[1] & 4) == enabled
+  assert bool(data[1] & 1) == assist
+
+
+def accord_hybrid():
+  fingerprint = gen_empty_fingerprint()
+  fingerprint[1][0x184] = 8
+  cp = CarInterface.get_params(CAR.HONDA_ACCORD, fingerprint, [], True, False, False)
+  return BoschLongitudinal(cp, CarControllerParams(cp))
+
+
+@pytest.mark.parametrize("speed,target,pitch,expected", (
+  (0.68, -0.39, 0.045, -0.69),
+  (0.47, -0.33, 0.0, -0.63),
+  (0.77, -0.35, 0.0, -0.608),
+  (0.60, -2.6, 0.05, -2.6),
+))
+def test_accord_hybrid_final_braking(speed, target, pitch, expected):
+  controller = accord_hybrid()
+  controller.observe_orientation((0., pitch, 0.))
+  cc, cs = inputs(speed, measured=0.1)
+  cp = controller.CP
+  packer = CANPacker(DBC[CAR.HONDA_ACCORD][Bus.pt])
+  for state, counter in (("pid", 0), ("stopping", 1)):
+    cc.actuators.longControlState = state
+    accel, gas, force, braking = controller.update(cc, cs, target)
+    assert accel == pytest.approx(expected)
+    _, (address, data, _) = create_acc_commands(packer, CanBus(cp), True, True, accel, gas, counter, cp, force, braking)
+    assert address == 0x1DF
+    assert int.from_bytes(data[:2], "big", signed=True) == -30000
+    assert (int.from_bytes(data[3:5], "big", signed=True) >> 5) == round(expected * 100)
+    assert data[4] & 0x1C == (0x0C if counter else 0x14)
+  assert controller.bosch_gas_factor == controller.bosch_wind_factor == 1.0
+  cc.actuators.longControlState = "pid"
+  assert not controller.update(cc, cs, 0.5)[3]
+
+
+@pytest.mark.parametrize("kwargs,target", (
+  ({"speed": 1.2}, -0.4), ({"speed": 0.5}, -0.1), ({"speed": 0.5}, 0.5),
+  ({"active": False}, -0.4), ({"gas": True}, -0.4), ({"brake": True}, -0.4), ({"state": "off"}, -0.4),
+))
+def test_accord_hybrid_creep_exclusions(kwargs, target):
+  cc, cs = inputs(**kwargs)
+  assert accord_hybrid().update(cc, cs, target) == owner().update(cc, cs, target)
+  assert owner().update(*inputs(0.5), -0.4)[0] == -0.4

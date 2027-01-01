@@ -9,13 +9,21 @@ import unittest
 
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
-from openpilot.starpilot.lateral.adjacent_lane_evidence import adjacent_lane_available
-from openpilot.starpilot.lateral.auto_lane_change import ClockEpochGuard, auto_evidence, session_policy, steering_capable
+from openpilot.starpilot.lateral.adjacent_lane_evidence import LaneEvidence, adjacent_lane_evidence
+from openpilot.starpilot.lateral.auto_lane_change import ClockEpochGuard, auto_evidence as classify_auto_evidence, session_policy, steering_capable
 from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy, decode as decode_policy
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.lateral.lane_change_status_wire import (
   Direction, LaneChangeStatus, Phase, alert_wording, decode, encode, encode_optional, fresh_for_model,
 )
+
+
+def auto_evidence(*args, **kwargs):
+  return classify_auto_evidence(*args, **kwargs) == LaneEvidence.AVAILABLE
+
+
+def adjacent_lane_available(*args):
+  return adjacent_lane_evidence(*args) == LaneEvidence.AVAILABLE
 
 
 def line(y):
@@ -135,7 +143,7 @@ class TestAutoLaneChange(unittest.TestCase):
     sm, frame = submaster(now), model()
     self.assertTrue(auto_evidence(sm, frame, 1, 3.0, now_mono_ns=now, now_boot_ns=10_050_000_000, model_valid=True, vehicle_capable=True))
     frame.laneLineProbs[3] = 0.2
-    self.assertTrue(auto_evidence(sm, frame, 1, 3.0, now_mono_ns=now, now_boot_ns=10_050_000_000, model_valid=True, vehicle_capable=True))
+    self.assertFalse(auto_evidence(sm, frame, 1, 3.0, now_mono_ns=now, now_boot_ns=10_050_000_000, model_valid=True, vehicle_capable=True))
     frame.laneLineProbs[3] = 0.95
     sm.values["carControl"].enabled = False
     self.assertTrue(auto_evidence(sm, frame, 1, 3.0, now_mono_ns=now, now_boot_ns=10_050_000_000, model_valid=True, vehicle_capable=True))
@@ -182,16 +190,134 @@ class TestAutoLaneChange(unittest.TestCase):
                                   now_boot_ns=frame.timestampEof + 50_000_000, model_valid=True, vehicle_capable=True))
     self.assertFalse(adjacent_lane_available(frame, -1, 3.5))
 
+  def test_width_dip_requires_fresh_valid_geometry_and_clear_road_edge(self):
+    now = 1_000_000_000
+    sm = submaster(now)
+    frame = model()
+    frame.laneLines[0] = line(-4.5)
+    kwargs = {"now_mono_ns": now, "now_boot_ns": 10_050_000_000, "model_valid": True, "vehicle_capable": True}
+    self.assertEqual(classify_auto_evidence(sm, frame, -1, 2.7432, **kwargs), LaneEvidence.WIDTH_DIP)
+    self.assertEqual(classify_auto_evidence(sm, frame, -1, 2.7432, now_mono_ns=now, now_boot_ns=10_050_000_000,
+                                                  model_valid=False, vehicle_capable=True),
+                     LaneEvidence.UNAVAILABLE)
+    frame.roadEdges[0] = line(-4.4)
+    self.assertEqual(classify_auto_evidence(sm, frame, -1, 2.7432, **kwargs), LaneEvidence.UNAVAILABLE)
+
   def test_nearer_road_edge_and_zero_width_configuration(self):
     frame = model()
     for direction, edge, y in ((-1, 0, -3.0), (1, 1, 3.0)):
       with self.subTest(direction=direction):
         frame.roadEdges[edge] = line(y)
         self.assertFalse(adjacent_lane_available(frame, direction, 3.0))
-        self.assertTrue(adjacent_lane_available(frame, direction, 0.0))
+        self.assertFalse(adjacent_lane_available(frame, direction, 0.0))
     self.assertFalse(adjacent_lane_available(frame, 0, 0.0))
     self.assertFalse(adjacent_lane_available(frame, -1, -0.1))
     self.assertFalse(adjacent_lane_available(frame, -1, 4.573))
+
+  def test_unseen_far_line_cannot_be_replaced_by_pavement(self):
+    shoulder = model()
+    shoulder.laneLines[3], shoulder.roadEdges[1], shoulder.laneLineProbs[3] = line(3.6), line(3.9), 0.0
+    self.assertFalse(adjacent_lane_available(shoulder, 1, 1.2192))
+    self.assertFalse(adjacent_lane_available(shoulder, 1, 0.0))
+    shoulder.laneLineProbs[3] = 0.9
+    self.assertTrue(adjacent_lane_available(shoulder, 1, 1.2192))
+    opening = model()
+    opening.laneLines[3], opening.roadEdges[1], opening.laneLineProbs[3] = line(4.4), line(4.5), 0.0
+    self.assertFalse(adjacent_lane_available(opening, 1, 1.2192))
+    mirrored = model()
+    mirrored.laneLines[0], mirrored.roadEdges[0], mirrored.laneLineProbs[0] = line(-3.6), line(-3.9), 0.0
+    self.assertFalse(adjacent_lane_available(mirrored, -1, 1.2192))
+
+  def test_wide_shoulder_requires_two_confident_ordered_markings(self):
+    for direction, inner, outer, edge in ((-1, 1, 0, 0), (1, 2, 3, 1)):
+      for minimum in (0., 2.7432):
+        frame = model()
+        frame.roadEdges[edge] = line(direction * 10.)
+        for index in (inner, outer):
+          frame.laneLineProbs[index] = .69
+          self.assertEqual(adjacent_lane_evidence(frame, direction, minimum), LaneEvidence.UNAVAILABLE)
+          frame.laneLineProbs[index] = .95
+        self.assertTrue(adjacent_lane_available(frame, direction, minimum))
+        frame.laneLines[outer] = line(-direction * 5.5)
+        self.assertFalse(adjacent_lane_available(frame, direction, minimum))
+        frame.laneLines[outer] = line(direction * 5.5)
+        frame.roadEdges[edge].y[8] = direction * 3.
+        self.assertFalse(adjacent_lane_available(frame, direction, minimum))
+
+  def test_brief_interior_stripe_dip_requires_an_established_countdown(self):
+    for direction, inner, outer, edge in ((-1, 1, 0, 0), (1, 2, 3, 1)):
+      frame = model()
+      frame.roadEdges[edge] = line(direction * 9.5)
+      frame.laneLineProbs[outer] = .65
+      self.assertEqual(adjacent_lane_evidence(frame, direction, 2.7432), LaneEvidence.UNAVAILABLE)
+      self.assertEqual(adjacent_lane_evidence(frame, direction, 2.7432, tracking=True), LaneEvidence.MARKING_DIP)
+      self.assertEqual(adjacent_lane_evidence(frame, direction, 3.9, tracking=True), LaneEvidence.UNAVAILABLE)
+      frame.laneLineProbs[inner] = .6
+      self.assertEqual(adjacent_lane_evidence(frame, direction, 2.7432, tracking=True), LaneEvidence.UNAVAILABLE)
+      frame.laneLineProbs[inner] = .95
+      frame.roadEdges[edge] = line(direction * 4.)
+      self.assertEqual(adjacent_lane_evidence(frame, direction, 2.7432, tracking=True), LaneEvidence.UNAVAILABLE)
+
+  def test_curb_lane_countdown_requires_current_full_evidence(self):
+    from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+    from openpilot.starpilot.lateral.tests.test_lane_change_floor import state
+    for direction in (-1, 1):
+      for interruption in ("short", "long", "blind", "lost", "edge", "cruise", "narrow", "uncertain", "nav"):
+        with self.subTest(direction=direction, interruption=interruption):
+          helper = DesireHelper(LaneChangePolicy(auto_lane_change=True, auto_delay_s=1.))
+          car = state(25.)
+          car.brakePressed = False
+          car.leftBlinker, car.rightBlinker = direction < 0, direction > 0
+          outer = 0 if direction < 0 else 3
+
+          def tick(prob, defect="", outer=outer, direction=direction, car=car, helper=helper):
+            frame = model()
+            frame.laneLineProbs[outer] = prob
+            if defect == "edge":
+              frame.roadEdges[int(direction > 0)].y[8] = direction * 4.
+            if defect == "narrow":
+              frame.laneLines[outer] = line(direction * 4.4)
+            if defect == "uncertain":
+              frame.laneLineStds[outer] = .6
+            car.leftBlindspot = car.rightBlindspot = defect == "blind"
+            evidence = adjacent_lane_evidence(frame, direction, 2.7432)
+            helper.update(car, True, 1., engaged=defect != "cruise", auto_evidence=evidence == LaneEvidence.AVAILABLE,
+                          tracking_lane=evidence == LaneEvidence.TRACKING, marking_dip=evidence == LaneEvidence.MARKING_DIP,
+                          width_dip=evidence == LaneEvidence.WIDTH_DIP, nav_request=direction if defect == "nav" else 0)
+          for _ in range(15):
+            tick(.58)
+          for _ in range(12 if interruption == "long" else 4):
+            tick(.05 if interruption == "lost" else .35, interruption)
+          for _ in range(8):
+            tick(.62)
+          self.assertEqual(helper.lane_change_state, log.LaneChangeState.preLaneChange)
+          tick(.76)
+          expected = log.LaneChangeState.laneChangeStarting if interruption == "short" else log.LaneChangeState.preLaneChange
+          self.assertEqual(helper.lane_change_state, expected)
+
+  def test_uncertain_lane_resets_auto_delay_but_allows_a_clear_manual_nudge(self):
+    from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+    from openpilot.starpilot.lateral.tests.test_lane_change_floor import state
+    helper = DesireHelper(LaneChangePolicy(auto_lane_change=True, auto_delay_s=.2, minimum_lane_width_m=0.))
+    frame = model()
+    def step(nudge=False, blind=False):
+      car = state(25., torque=nudge)
+      car.leftBlindspot = blind
+      evidence = adjacent_lane_evidence(frame, -1, 0.)
+      helper.update(car, True, 1., engaged=True, auto_evidence=evidence == LaneEvidence.AVAILABLE,
+                    width_dip=evidence == LaneEvidence.WIDTH_DIP)
+    for _ in range(4):
+      step()
+    self.assertGreater(helper.pre_lane_change_timer, 0.)
+    frame.laneLineProbs[0] = .1
+    for _ in range(10):
+      step()
+    self.assertEqual(helper.pre_lane_change_timer, 0.)
+    step(nudge=True, blind=True)
+    self.assertEqual(helper.lane_change_state, log.LaneChangeState.preLaneChange)
+    step()
+    step(nudge=True)
+    self.assertEqual(helper.lane_change_state, log.LaneChangeState.laneChangeStarting)
 
   def test_width_geometry_rejects_malformed_coordinates_and_metadata(self):
     for defect in ("nan", "infinite", "short", "reversed_x", "missing_edge", "bad_probability", "negative_std"):
@@ -331,3 +457,22 @@ def replace_status_phase(status, phase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+def test_width_countdown_needs_a_fresh_marking_at_launch():
+  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+  from openpilot.starpilot.lateral.tests.test_lane_change_floor import state
+
+  for gap in (3, 4):
+    helper = DesireHelper(LaneChangePolicy(auto_lane_change=True, auto_delay_s=.5))
+    car = state(22.)
+    frame = model()
+    frame.roadEdges[0] = line(-9.5)
+    for prob in [.95] * 10 + [.28] * gap:
+      frame.laneLineProbs[0] = prob
+      evidence = adjacent_lane_evidence(frame, -1, 2.7432, tracking=helper.tracking_time > 0. and helper.marking_gap < .15)
+      helper.update(car, True, 0., engaged=True, auto_evidence=evidence == LaneEvidence.AVAILABLE,
+                    marking_dip=evidence == LaneEvidence.MARKING_DIP)
+      assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    helper.update(car, True, 0., engaged=True, auto_evidence=True)
+    assert helper.lane_change_state == (log.LaneChangeState.laneChangeStarting if gap == 3 else log.LaneChangeState.preLaneChange)

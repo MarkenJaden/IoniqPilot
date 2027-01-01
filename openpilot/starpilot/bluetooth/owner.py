@@ -45,6 +45,9 @@ def set_device_class(major: int, minor: int) -> bool:
 BLUEZ = 'org.bluez'
 ADAPTER = 'org.bluez.Adapter1'
 DEVICE = 'org.bluez.Device1'
+# BlueZ Connect failures that mean the device never answered.
+UNREACHABLE_ERRORS = ('org.bluez.Error.Failed', 'org.bluez.Error.NotAvailable', 'org.bluez.Error.NotReady',
+                      'org.bluez.Error.ConnectionAttemptFailed', 'org.bluez.Error.BREDR.ProfileUnavailable')
 AGENT = 'org.bluez.Agent1'
 AGENT_PATH = '/org/starpilot/bluetooth/pairing'
 ADMISSION_LOCK = Path('/data/starpilot/bluetooth-owner.lock')
@@ -255,7 +258,11 @@ class BlueZ:
       devices.append({'path': path, 'address': address, 'name': str(name)[:80],
                       'paired': props.get('Paired') is True, 'connected': props.get('Connected') is True,
                       'trusted': props.get('Trusted') is True,
-                      'audioSink': '0000110b-0000-1000-8000-00805f9b34fb' in profiles})
+                      'audioSink': '0000110b-0000-1000-8000-00805f9b34fb' in profiles,
+                      'panCapable': '00001116-0000-1000-8000-00805f9b34fb' in profiles,
+                      'iphone': '00000000-deca-fade-deca-deafdecacafe' in profiles,
+                      'phone': major_class == 2 or '00000000-deca-fade-deca-deafdecacafe' in profiles or
+                               '00001116-0000-1000-8000-00805f9b34fb' in profiles})
     return devices
 
   def ensure_name(self, path: str, adapter: dict) -> dict:
@@ -294,8 +301,18 @@ class BlueZ:
     path = self._device_path(address)
     if operation == 'forget':
       self._call(adapter_path, ADAPTER, 'RemoveDevice', 'o', (path,))
-    elif operation in ('connect', 'disconnect'):
-      self._call(path, DEVICE, operation.capitalize())
+    elif operation == 'connect':
+      try:
+        self._call(path, DEVICE, 'Connect')
+      except TimeoutError:
+        raise BluetoothRejected('Device did not respond', code='unreachable') from None
+      except BluetoothRejected as error:
+        # Off, out of range or held by another phone/app; not a changed device.
+        if str(error) in UNREACHABLE_ERRORS:
+          raise BluetoothRejected(f'Device did not respond ({error})', code='unreachable') from None
+        raise
+    elif operation == 'disconnect':
+      self._call(path, DEVICE, 'Disconnect')
     else:
       raise ValueError('Unsupported Bluetooth operation')
 
@@ -583,6 +600,7 @@ class BluetoothOwner:
     self.admission_lock = admission_lock
     self.admission_file = None
     self.power_change_active = False
+    self.uniden: Any = None
 
   def _admission_enter(self) -> None:
     if self.admission_file is not None:
@@ -832,6 +850,16 @@ class BluetoothOwner:
 
     threading.Thread(target=worker, name='starport_forget_car', daemon=True).start()
 
+  @staticmethod
+  def _forget_pan_peer(address: str) -> None:
+    """Clear the forgotten phone's saved hotspot."""
+    try:
+      from openpilot.starpilot.bluetooth.pan import forget_saved_peer
+      forget_saved_peer(address)
+    except (OSError, ValueError):
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.warning('Bluetooth hotspot selection could not be cleared')
+
   def request(self, operation: str, *, address: str | None = None, enabled: bool | None = None,
               session: tuple | None = None, prompt_id: str | None = None, accepted: bool | None = None,
               value: str = '', power_on_for_starport: bool = False) -> dict:
@@ -951,7 +979,9 @@ class BluetoothOwner:
         self._client().operation(operation, address)
         if operation == 'forget':
           assert address is not None
+          self.uniden = None
           self._forget_starport_car(address)
+          self._forget_pan_peer(address)
       if operation == 'power' and not enabled:
         self.systemctl(['sudo', '-n', 'systemctl', 'stop', RADIO_UNIT], check=True, timeout=15)
         self.close()

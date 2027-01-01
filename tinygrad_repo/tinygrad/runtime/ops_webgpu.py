@@ -1,5 +1,6 @@
 import functools, struct
-from tinygrad.device import BufferStorage, Compiled, Allocator, BufferSpec, Program, TinyELF
+from tinygrad.device import BufferStorage, Compiled, Allocator, BufferSpec, Program
+from tinygrad.renderer import TinyELF
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer.wgsl import WGSLRenderer
 from tinygrad.helpers import round_up, suppress_finalizing, getenv, to_mv
@@ -57,6 +58,11 @@ class WebGPUProgram(Program['WebGpuDevice']):
     # Creating shader module
     shader = webgpu.WGPUShaderModuleWGSLDescriptor(code=to_wgpu_str(obj.lib.decode()),
                                                    chain=webgpu.WGPUChainedStruct(sType=webgpu.WGPUSType_ShaderSourceWGSL))
+    # dawn compiles Metal shaders with fast math unless strict math is requested
+    if webgpu.WGPUFeatureName_ShaderModuleCompilationOptions in self.dev.features:
+      options = webgpu.WGPUShaderModuleCompilationOptions(
+        chain=webgpu.WGPUChainedStruct(sType=webgpu.WGPUSType_ShaderModuleCompilationOptions), strictMath=True)
+      shader.chain.next = c.pointer(options.chain)
     module = webgpu.WGPUShaderModuleDescriptor(nextInChain=ctypes.cast(ctypes.pointer(shader), ctypes.POINTER(webgpu.struct_WGPUChainedStruct)))
 
     # Check compiler error
@@ -164,6 +170,7 @@ class WebGpuAllocator(Allocator['WebGpuDevice']):
   def _free(self, storage:BufferStorage, options:BufferSpec): self.dev.free(storage.buf)
 
 class WebGpuDevice(Compiled):
+  renderers = [WGSLRenderer]
   def __init__(self, device:str):
     # Requesting an adapter
     adapter_res = InstanceRequestAdapter(instance, webgpu.WGPURequestAdapterOptions(
@@ -172,7 +179,8 @@ class WebGpuDevice(Compiled):
     # Get supported features
     webgpu.wgpuAdapterGetFeatures(adapter_res, supported_features:=webgpu.WGPUSupportedFeatures())
     self.features = [feat for i in range(supported_features.featureCount)
-                     if (feat:=supported_features.features[i]) in [webgpu.WGPUFeatureName_TimestampQuery, webgpu.WGPUFeatureName_ShaderF16]]
+                     if (feat:=supported_features.features[i]) in [webgpu.WGPUFeatureName_TimestampQuery, webgpu.WGPUFeatureName_ShaderF16,
+                                                                   webgpu.WGPUFeatureName_ShaderModuleCompilationOptions]]
     webgpu.wgpuSupportedFeaturesFreeMembers(supported_features)
     dev_desc = webgpu.WGPUDeviceDescriptor(requiredFeatureCount=len(self.features),
                                            requiredFeatures=(webgpu.WGPUFeatureName * len(self.features))(*self.features))
@@ -187,7 +195,7 @@ class WebGpuDevice(Compiled):
 
     webgpu.wgpuAdapterRelease(adapter_res)
 
-    super().__init__(device, WebGpuAllocator(self), [WGSLRenderer], WebGPUProgram,
+    super().__init__(device, WebGpuAllocator(self), WebGPUProgram,
                      arch="shader-f16" * (webgpu.WGPUFeatureName_ShaderF16 in self.features))
 
   def synchronize(self, timeout:int|None=None): QueueOnSubmittedWorkDone(self.queue)

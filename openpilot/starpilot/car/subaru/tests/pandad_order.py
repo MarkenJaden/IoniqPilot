@@ -17,15 +17,18 @@ class PandadOrder:
     # Board USB0xd5 initializer reads request first, permission second.
     request = int(self.safety.aol_get_request_mask())
     permission = int(self.safety.aol_get_permission_mask())
-    mode = ctypes.c_uint16.in_dll(self.lib, 'current_safety_mode').value
-    word = ctypes.c_uint16.in_dll(self.lib, 'current_safety_param').value
+    mode = self.lib.get_current_safety_mode()
+    word = self.lib.get_current_safety_param()
     capability = int(ctypes.c_void_p.in_dll(self.lib, 'aol_policy').value is not None)
     return request, permission, mode, word, capability
 
   def exchange(self, line):
     assert self.process.poll() is None
+    assert self.process.stdin is not None
     self.process.stdin.write(line + '\n')
+    assert self.process.stdin is not None
     self.process.stdin.flush()
+    assert self.process.stdout is not None
     result = self.process.stdout.readline().strip().split()
     assert result, self.process.poll()
     return result
@@ -93,8 +96,10 @@ class PandadOrder:
     return wire, {'before': before, 'plan': (capable, request, retain), 'heartbeat': self.heartbeat, 'after': after, 'session': session}
 
   def close(self):
+    assert self.process.stdin is not None
     self.process.stdin.close()
     try:
       assert self.process.wait(timeout=10) == 0
     finally:
+      assert self.process.stdout is not None
       self.process.stdout.close()

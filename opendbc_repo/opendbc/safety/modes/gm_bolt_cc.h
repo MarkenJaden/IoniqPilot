@@ -9,6 +9,7 @@ static bool gm_aol_mode_valid(void);
 static GmBoltCcGate gm_bolt_cc_state;
 static bool gm_bolt_cc_removed;
 static bool gm_bolt_cc_stock_only;
+static bool gm_bolt_cc_adaptive;
 static bool gm_bolt_cc_stock_main;
 static unsigned int gm_bolt_cc_generation;
 static uint8_t gm_bolt_cc_pscm[8];
@@ -28,7 +29,7 @@ static uint64_t gm_bolt_cc_now_ns(void) {
 static void gm_bolt_cc_profile_rx(const CANPacket_t *msg) {
   const uint64_t now = gm_bolt_cc_now_ns();
   // Shared safety revocation remains latched until a physical rearm edge.
-  if (!controls_allowed && gm_bolt_cc_state.armed) {
+  if (!safety.controls_allowed && gm_bolt_cc_state.armed) {
     gm_bolt_cc_state.armed = false;
   }
   if (gm_bolt_cc_receive(&gm_bolt_cc_state, msg->addr, msg->bus, msg->data, GET_LEN(msg), now)) {
@@ -38,20 +39,20 @@ static void gm_bolt_cc_profile_rx(const CANPacket_t *msg) {
           gm_bolt_cc_pscm[i] = msg->data[i];
         }
         const unsigned int torque_raw = (((unsigned int)msg->data[6] & 7U) << 8U) | (unsigned int)msg->data[7];
-        update_sample(&torque_driver, to_signed((int)torque_raw, 11));
+        update_sample(&safety.torque_driver, to_signed((int)torque_raw, 11));
       }
       if (msg->addr == 0x34AU) {
-        vehicle_moving = gm_bolt_cc_state.speed > (0.311F / 3.6F);
+        safety.vehicle_moving = gm_bolt_cc_state.speed > (0.311F / 3.6F);
       }
       if (gm_bolt_cc_stock_only && (msg->addr == 0xC9U)) {
         gm_bolt_cc_stock_main = GET_BIT(msg, 29U);
         if (!gm_bolt_cc_stock_main) { gm_bolt_cc_state.credit = false; }
       }
-      brake_pressed = gm_bolt_cc_state.brake;
-      gas_pressed = gm_bolt_cc_state.gas;
-      regen_braking = gm_bolt_cc_state.regen;
-      cruise_engaged_prev = gm_bolt_cc_state.active;
-      controls_allowed = gm_bolt_cc_state.armed && gm_bolt_cc_state.active;
+      safety.brake_pressed = gm_bolt_cc_state.brake;
+      safety.gas_pressed = gm_bolt_cc_state.gas;
+      safety.regen_braking = gm_bolt_cc_state.regen;
+      safety.cruise_engaged_prev = gm_bolt_cc_state.active;
+      safety.controls_allowed = gm_bolt_cc_state.armed && gm_bolt_cc_state.active;
     }
   }
 }
@@ -69,7 +70,12 @@ static bool gm_bolt_cc_profile_tx(const CANPacket_t *msg) {
     allowed = stock_cancel && gm_bolt_cc_transmit(&gm_bolt_cc_state, msg->addr, msg->bus, msg->data, GET_LEN(msg), now,
                                   longitudinal_controls_allowed(), get_longitudinal_allowed());
   } else if ((msg->addr == 0x180U) && (msg->bus == 0U) && (GET_LEN(msg) == 4U)) {
-    allowed = fresh && (!gm_aol_lateral_allowed() || gm_bolt_cc_state.drive) && gm_tx_hook(msg);
+    const bool paddle_steer = !gm_bolt_cc_adaptive && !gm_bolt_cc_stock_only &&
+      gm_bolt_cc_state.paddle_gear && (gm_bolt_cc_state.paddle_pressed_ns != 0ULL) &&
+      ((now - gm_bolt_cc_state.paddle_pressed_ns) <= 100000000ULL) &&
+      ((now - gm_bolt_cc_state.stamps[5]) <= 100000000ULL) &&
+      ((now - gm_bolt_cc_state.regen_ts) <= 100000000ULL);
+    allowed = fresh && (!gm_aol_lateral_allowed() || gm_bolt_cc_state.drive || paddle_steer) && gm_tx_hook(msg);
   } else if ((msg->addr == 0x184U) && (msg->bus == 2U) && (GET_LEN(msg) == 8U) && (gm_bolt_cc_generation != 0U)) {
     const uint8_t masks[8] = {0x3FU, 0xFFU, 0x3FU, 0xFFU, 0x7BU, 0xFFU, 7U, 0xFFU};
     uint8_t expected[8];
@@ -115,7 +121,7 @@ static bool gm_bolt_cc_profile_fwd(int bus, int addr) {
 static safety_config gm_bolt_cc_profile_init(uint16_t tag) {
   const unsigned int tag_value = tag;
   const unsigned int generation = ((tag_value >= 1U) && (tag_value <= 6U)) ? (((tag_value - 1U) / 2U) + 1U) : 0U;
-  const bool gm_bolt_cc_adaptive = (tag == 7U) || (tag == 8U);
+  gm_bolt_cc_adaptive = (tag == 7U) || (tag == 8U);
   const bool gm_bolt_cc_camera_required = tag == 7U;
   gm_bolt_cc_generation = gm_bolt_cc_adaptive ? 3U : generation;
   gm_bolt_cc_removed = (gm_bolt_cc_generation != 0U) && ((tag % 2U) == 0U);
@@ -213,7 +219,7 @@ static unsigned int gm_bolt_cc_tag(uint16_t word) {
 static bool gm_bolt_cc_selected;
 
 static safety_config gm_bolt_cc_init(uint16_t word) {
-  const unsigned int experience = (unsigned int)alternative_experience;
+  const unsigned int experience = (unsigned int)safety.alternative_experience;
   gm_cancel_remap_enabled = ((experience == GM_ALT_EXP_REMAP_CANCEL_TO_DISTANCE) ||
     (experience == (GM_ALT_EXP_ALWAYS_ON_LATERAL | GM_ALT_EXP_REMAP_CANCEL_TO_DISTANCE))) && gm_cancel_remap_word(word);
   safety_config ret;
@@ -223,7 +229,7 @@ static safety_config gm_bolt_cc_init(uint16_t word) {
     ret = nooutput_init(0U);
   } else {
     gm_hybrid_rejected = ((word & 0xFF00U) == 0xE800U) && ((word > 0xE805U) ||
-      ((alternative_experience != 0) && (alternative_experience != 32)));
+      ((safety.alternative_experience != 0) && (safety.alternative_experience != 32)));
     gm_hybrid_selected = (word >= 0xE800U) && (word <= 0xE805U);
     if (gm_hybrid_selected) {
       gm_bolt_cc_selected = false;
@@ -235,8 +241,8 @@ static safety_config gm_bolt_cc_init(uint16_t word) {
       gm_bolt_cc_selected = tag != 0U;
       ret = (tag != 0U) ? gm_bolt_cc_profile_init((uint16_t)tag) : gm_init(word);
       gm_aol_initialize(gm_aol_profile_word(word) && gm_aol_mode_valid());
-      gm_aol_stock_only = gm_bolt_cc_stock_only || (word == 16U) || (word == 0xC162U);
-      gm_aol_stock_gateway = word == 16U;
+      gm_aol_stock_gateway = (word == 16U) || (word == 0xC164U);
+      gm_aol_stock_only = gm_bolt_cc_stock_only || gm_aol_stock_gateway || (word == 0xC162U);
     }
     gm_cruise_status_reset(word);
   }

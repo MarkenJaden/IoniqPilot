@@ -6,6 +6,7 @@ from opendbc.car.gm.tests import test_bolt_auto_fingerprint_pure as fingerprint_
 
 
 EXPECTED = {
+  'gm.CHEVROLET_TAHOE_CC': 'b95dc442eb396d964fc303389dfefe689f518cb67d40db852fd16d5edb70d1ee',
   'gm.CHEVROLET_BOLT_CC_2017': '84a0177d0dfb1e3710a4e7b8abdb8fbbc4407c5596c1a14f10071c387279c03d',
   'gm.CHEVROLET_EQUINOX_CC': 'c9f20c9e63f76d1270d315775088e68b6b11f0472f18283164e887fe328cd0f7',
   'gm.CHEVROLET_SUBURBAN_CC': '7ce113446702764109bdad71e722479017d2d1fbf9bd73d68d540db9404d0e37',
@@ -61,7 +62,7 @@ class TestGMAutoIdentity(unittest.TestCase):
     from opendbc.car import Bus, gen_empty_fingerprint
     from opendbc.car.gm.fingerprints import FINGERPRINTS
     from opendbc.car.gm.interface import CarInterface
-    from opendbc.car.gm.values import (CAR, DBC, GMFlags, ORDINARY_CC_WORD, MALIBU_CC_F1_WORD,
+    from opendbc.car.gm.values import (CAR, DBC, GMFlags, ORDINARY_CC_WORD, XT5_CC_WORD, MALIBU_CC_F1_WORD,
                                      MALIBU_CC_F1_STOCK_WORD, GMSafetyFlags, is_ordinary_cc_profile,
                                      is_ordinary_cc_stock_profile, control_flags)
     from opendbc.car import structs
@@ -78,7 +79,7 @@ class TestGMAutoIdentity(unittest.TestCase):
         fp[0].update(variant)
         f1 = car == CAR.CHEVROLET_MALIBU_CC and 0xBE not in variant
         expected_flags = int(GMFlags.CC_LONG | (GMFlags.NO_ACCELERATOR_POS_MSG if f1 else 0))
-        expected_word = MALIBU_CC_F1_WORD if f1 else ORDINARY_CC_WORD
+        expected_word = MALIBU_CC_F1_WORD if f1 else XT5_CC_WORD if car == CAR.CADILLAC_XT5_CC else ORDINARY_CC_WORD
         for alpha, release in ((False, False), (True, False), (True, True)):
           cp = CarInterface.get_params(car, fp, [], alpha, release, False)
           self.assertEqual(cp.carFingerprint, car)

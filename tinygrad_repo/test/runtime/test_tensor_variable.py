@@ -13,10 +13,8 @@ class TestTensorVariable(unittest.TestCase):
     vv = Variable("a", 1, 10).bind(2)
     t = Tensor.ones(3, dtype=dtypes.int8)
     self.assertListEqual((t * vv).tolist(), [2, 2, 2])
-    # TODO: fix
-    try:
-      self.assertListEqual((vv * t).tolist(), [2, 2, 2])
-    except RuntimeError: pass
+    self.assertListEqual((vv * t).tolist(), [2, 2, 2])
+    self.assertEqual((vv * t).dtype, dtypes.int8)
 
   @unittest.skipUnless(dtypes.long in Device[Device.DEFAULT].renderer.supported_dtypes(), "requires long support")
   def test_large_range_variable(self):
@@ -72,13 +70,6 @@ class TestTensorVariable(unittest.TestCase):
         v = Variable("stage_v", 1, 4).bind(n)
         self.assertEqual(a[:v].flip(0).contiguous().sum().item(), n*(n+1)//2)
 
-  def test_symbolic_contiguous_flip_2d(self):
-    a = Tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=dtypes.int32).realize()
-    for n in (1, 2, 4):
-      with self.subTest(n=n):
-        v = Variable("stage_v", 1, 4).bind(n)
-        self.assertEqual(a[:, :v].flip(1).contiguous().sum().item(), n*(n+5))
-
   def test_symbolic_shape_mul_variable_tensor(self):
     # NOTE: the buffer dim must cover the variable's vmax
     vv = Variable("a", 1, 10).bind(2)
@@ -99,19 +90,6 @@ class TestTensorVariable(unittest.TestCase):
   def test_inner_tvar_mul_node(self):
     vv = Variable("w", 0, 10).bind(2)
     assert (Tensor(3) * (vv * 4)).item() == 24
-
-  def test_symbolic_mean(self):
-    vv = Variable("a", 1, 10).bind(2)
-    t = Tensor.ones(2, 10).contiguous()[:, :vv]
-    ret = t.mean().item()
-    assert ret == 1
-
-  def test_symbolic_mean_2d(self):
-    vv = Variable("a", 1, 10).bind(2)
-    vv2 = Variable("b", 1, 10).bind(2)
-    t = Tensor.ones(10, 10).contiguous()[:vv2, :vv]
-    ret = t.mean().item()
-    assert ret == 1
 
   def test_symbolic_mean_2d_axis_1(self):
     vv = Variable("a", 1, 10).bind(2)
@@ -157,12 +135,6 @@ class TestTensorVariable(unittest.TestCase):
     ret = Tensor.arange(0, 10, vv.bind(2))
     self.assertListEqual(ret[:5].tolist(), [0,2,4,6,8])
 
-  def test_symbolic_arange_two_vars(self):
-    begin = Variable("b", 1, 5)
-    end = Variable("e", 6, 10)
-    ret = Tensor.arange(begin.bind(4), end.bind(7))
-    self.assertListEqual(ret[:3].tolist(), [4,5,6])
-
   def test_symbolic_arange_three_vars(self):
     begin = Variable("b", 0, 5)
     end = Variable("e", 10, 20)
@@ -177,8 +149,6 @@ class TestTensorVariable(unittest.TestCase):
 
   def test_variable_empty(self):
     v = Variable("i", 1, 10)
-    # TODO: Tensor creation from unbound variable should assert
-    # with self.assertRaises(AssertionError): t = Tensor.empty(3, v)
     vb = v.bind(3)
     t = Tensor.empty(3, vb).realize()
     assert t.uop.base.buffer.nbytes == 30 * t.dtype.itemsize

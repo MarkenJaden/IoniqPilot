@@ -5,7 +5,7 @@ import pytest
 
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.stock_aol import CLASSIC_BOSCH, NIDEC, RADARLESS, qualified, temporary_restriction, native_observation
+from opendbc.car.honda.stock_aol import MANUAL_AOL, CLASSIC_BOSCH, NIDEC, RADARLESS, qualified, temporary_restriction, native_observation
 from opendbc.car.honda.values import CAR, HondaFlags
 from openpilot.starpilot.aol.intent import AolSettings, AOL_TOGGLE
 from openpilot.starpilot.car.honda.aol import policy_for, create_intent, native_accepts_cp
@@ -68,7 +68,7 @@ def test_manual_unknown_namespace_and_extra_panda_denied(identity, hybrid):
   assert qualified(cp)  # Explicit registered selection retains truthful metadata.
   cp = final_cp(identity, hybrid=hybrid)
   cp.transmissionType = structs.CarParams.TransmissionType.manual
-  assert not qualified(cp)
+  assert qualified(cp) == (identity in MANUAL_AOL)
   cp = final_cp(identity, hybrid=hybrid)
   cp.flags |= 1 << 31
   assert not qualified(cp)
@@ -301,8 +301,9 @@ def test_starting_during_active_engagement_requires_a_fresh_disabled_epoch():
   assert intent.allowed_latch
 
 
-def test_actual_card_active_observation_requires_fresh_selfdrive_state(monkeypatch):
+def test_actual_card_active_observation_requires_fresh_selfdrive_state(monkeypatch, tmp_path):
   from openpilot.cereal import log
+  from openpilot.common.params import Params
   from openpilot.selfdrive.car import card as card_module
   from openpilot.selfdrive.car.card import Car
   from openpilot.starpilot.aol.intent import AolCardIntent
@@ -329,7 +330,8 @@ def test_actual_card_active_observation_requires_fresh_selfdrive_state(monkeypat
   host = Car.__new__(Car)
   host.CP, host.aol_card_intent = cp, intent
   host.aol_settings = intent.settings
-  host.CI = SimpleNamespace(update=lambda _: cs, CS=SimpleNamespace(),
+  host.params = Params(str(tmp_path))
+  host.CI = SimpleNamespace(update=lambda _: cs, CS=SimpleNamespace(), CC=None,
                             can_parsers=CarInterface.CarState(cp).get_can_parsers(cp))
   host.RI = SimpleNamespace(update=lambda _: None)
   host.car_gps_publisher = SimpleNamespace(update=lambda *args: None)
@@ -351,6 +353,8 @@ def test_actual_card_active_observation_requires_fresh_selfdrive_state(monkeypat
   host.can_rcv_cum_timeout_counter = 0
   monkeypatch.setattr(card_module, "REPLAY", False)
   monkeypatch.setattr(card_module.time, "monotonic_ns", lambda: now)
+  monkeypatch.setattr(card_module.time, "CLOCK_BOOTTIME", getattr(card_module.time, "CLOCK_BOOTTIME", 0), raising=False)
+  monkeypatch.setattr(card_module.time, "clock_gettime_ns", lambda _: now)
   monkeypatch.setattr(card_module.messaging, "drain_sock_raw", lambda *args, **kwargs: [b"fixture-can"])
   monkeypatch.setattr(card_module, "can_capnp_to_list", lambda _: [])
   native = SafetyState(1, True, now, now + 200_000_000, int(cp.safetyConfigs[0].safetyModel.raw),

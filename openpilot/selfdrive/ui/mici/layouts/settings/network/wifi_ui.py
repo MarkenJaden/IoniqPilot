@@ -122,7 +122,7 @@ class WifiButton(BigButton):
     self._wifi_manager.forget_connection(self._network.ssid)
 
   def on_forgotten(self):
-    self._network_forgetting = False
+    self._network_forgetting = self._wrong_password = False
 
   def set_network_missing(self, missing: bool):
     self._network_missing = missing
@@ -141,7 +141,7 @@ class WifiButton(BigButton):
     if self._network.is_tethering or self._network_forgetting:
       return False
 
-    return (self._is_saved and not self._wrong_password) or self._is_connecting
+    return self._is_saved or self._is_connecting
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
     if self._show_forget_btn and rl.check_collision_point_rec(rl.Vector2(mouse_pos.x, mouse_pos.y), self._forget_btn.rect):
@@ -209,6 +209,11 @@ class WifiButton(BigButton):
 
     if any((self._network_missing, self._is_connecting, self._is_connected, self._network_forgetting,
             self._network.security_type == SecurityType.UNSUPPORTED)):
+      self.disabled_reason = ("Network out of range. Move closer or choose a different network." if self._network_missing else
+                              "Wait for Wi-Fi to finish connecting." if self._is_connecting else
+                              "Wait for Wi-Fi to forget this network." if self._network_forgetting else
+                              "Already connected to this network." if self._is_connected else
+                              "Unsupported security. Choose a different network.")
       self.set_enabled(False)
       self._sub_label.set_color(rl.Color(255, 255, 255, int(255 * 0.585)))
       self._sub_label.set_font_weight(FontWeight.ROMAN)
@@ -220,7 +225,7 @@ class WifiButton(BigButton):
       elif self._is_connected:
         self.set_value("tethering" if self._network.is_tethering else "connected")
       elif self._network_missing:
-        # after connecting/connected since NM will still attempt to connect/stay connected for a while
+        # after connecting/connected since wpa_supplicant will still attempt to connect/stay connected for a while
         self.set_value("not in range")
       else:
         self.set_value("unsupported")
@@ -262,6 +267,7 @@ class ForgetButton(Widget):
 class ScanningButton(BigButton):
   def __init__(self):
     super().__init__("", "searching for networks")
+    self.disabled_reason = "Searching for Wi-Fi. Wait for networks to appear."
     self.set_enabled(False)
     self._loading_animation = LoadingAnimation()
 
@@ -316,6 +322,12 @@ class WifiUIMici(NavScroller):
         btn = WifiButton(network, self._wifi_manager)
         btn.set_click_callback(lambda ssid=network.ssid: self._connect_to_network(ssid))
         self._scroller.add_widget(btn)
+        if self._wifi_manager.is_connection_saved(network.ssid):
+          items = self._scroller.items
+          first_unsaved = next((i for i, b in enumerate(items) if isinstance(b, WifiButton) and b is not btn and
+                                not self._wifi_manager.is_connection_saved(b.network.ssid)), None)
+          if first_unsaved is not None:
+            items.insert(first_unsaved, items.pop())
 
     if re_sort:
       # Remove stale buttons and sort to match scan order, preserving eager state

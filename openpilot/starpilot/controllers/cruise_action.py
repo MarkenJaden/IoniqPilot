@@ -7,7 +7,7 @@ import time
 
 from openpilot.cereal import messaging
 from opendbc.car.structs import car
-from openpilot.selfdrive.car.cruise import V_CRUISE_MIN, V_CRUISE_MAX
+from openpilot.selfdrive.car.cruise import SlcConsumedButton, V_CRUISE_MIN, V_CRUISE_MAX
 from openpilot.starpilot.conditional_mode.ui_action import fresh_service
 
 LIFETIME_NS = 250_000_000
@@ -23,6 +23,16 @@ def tesla_set_speed(cp) -> bool:
   Card applies a request only while the switch is on (helper.tesla_set_speed)."""
   from opendbc.car.tesla.speed_sync import selected
   return selected(cp)
+
+
+def step_target(helper, step: int, is_metric: bool) -> float:
+  """The set speed (m/s) one scroll step from the comma's own: one display unit, or the next multiple of five."""
+  unit = 1 / 3.6 if is_metric else .44704
+  # Step from the displayed selection, avoiding rounded kph/mph boundary drift.
+  displayed = math.floor(helper.v_cruise_kph / 3.6 / unit + .5)
+  value = (displayed + step if abs(step) == 1 else
+           (displayed // 5 + 1) * 5 if step > 0 else ((displayed - 1) // 5) * 5)
+  return value * unit
 
 
 def eligible(cp) -> bool:
@@ -123,13 +133,13 @@ class CruiseActionConsumer:
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
       return
 
-  def apply(self, msg, cp, cs, sm, helper, *, now_ns: int, is_metric: bool, enabled: bool) -> bool:
+  def apply(self, msg, cp, cs, sm, helper, *, now_ns: int, is_metric: bool, enabled: bool, slc_pending=None) -> bool:
     try:
       kind = str(msg.slcAction.kind)
       if kind not in ("cruiseIncrease", "cruiseDecrease", "cruiseSet", "cruiseStep") or not msg.valid:
         return False
-      if kind == "cruiseStep" and not getattr(helper, 'tesla_set_speed', False):
-        return False
+      if kind == "cruiseStep" and (not getattr(helper, 'tesla_set_speed', False) or getattr(helper, 'tesla_direct_steps', False)):
+        return False  # card counts the driver's steps itself (apply_driver_steps): never both
       request = msg.slcAction.controllerCruise
       drive = int(sm["deviceState"].startedMonoTime)
       if drive != self.drive:
@@ -161,12 +171,7 @@ class CruiseActionConsumer:
           step = int(request.stepUnits)
           if step not in TESLA_STEPS or not helper.v_cruise_initialized:
             return False
-          unit = 1 / 3.6 if is_metric else .44704
-          # Step from the displayed selection, avoiding rounded kph/mph boundary drift.
-          displayed = math.floor(helper.v_cruise_kph / 3.6 / unit + .5)
-          value = (displayed + step if abs(step) == 1 else
-                   (displayed // 5 + 1) * 5 if step > 0 else ((displayed - 1) // 5) * 5)
-          target = value * unit
+          target = step_target(helper, step, is_metric)
         if not math.isfinite(target) or not V_CRUISE_MIN / 3.6 - 1e-5 <= target <= V_CRUISE_MAX / 3.6 + 1e-5:
           return False
         previous = helper.v_cruise_kph
@@ -175,6 +180,10 @@ class CruiseActionConsumer:
           helper.slc_cruise_change = (float(previous / 3.6), float(helper.v_cruise_kph / 3.6), 'accel' if helper.v_cruise_kph > previous else 'decel', False)
         if kind == "cruiseStep":
           self._record_tesla_receipt(request, cp, helper)
+        return True
+      if slc_pending is not None:
+        # Like the wheel buttons, a press answers the open prompt instead of changing speed.
+        helper.slc_consumed_button = SlcConsumedButton(slc_pending, 'accel' if kind == "cruiseIncrease" else 'decel')
         return True
       button = car.CarState.ButtonEvent.Type.accelCruise if kind == "cruiseIncrease" else car.CarState.ButtonEvent.Type.decelCruise
       return helper.adjust_v_cruise(button, cs, is_metric)

@@ -8,15 +8,20 @@ from opendbc.car import structs
 from opendbc.car.toyota.config_cache import cached_config
 from opendbc.car.toyota.values import CAR, ToyotaFlags
 
+AVALON_ADVERT_PEDAL_WORD = 0xBC49
+
 PARENT_WORDS = {
+  AVALON_ADVERT_PEDAL_WORD: 0x9449,
   0xE449: 0x9849,
   0xE649: 0x9A49,
   0x3049: 0x1049,
   0x3249: 0x1249,
   0x3449: 0x1449,
   0x3649: 0x1649,
+  0xA036: 0x8036,
   0xA042: 0x8042,
   0xA049: 0x8049,
+  0xA236: 0x8236,
   0xA242: 0x8242,
   0xA249: 0x8249,
   0xA449: 0x8449,
@@ -57,10 +62,10 @@ PARENT_WORDS = {
   0xE949: 0xC949,
   0xEA4D: 0xCA4D,
   0xEB49: 0xCB49,
-  0xF049: 0xD049,
+  0xF036: 0xD036,
   0xF04D: 0xD04D,
   0xF149: 0xD149,
-  0xF249: 0xD249,
+  0xF236: 0xD236,
   0xF24D: 0xD24D,
   0xF349: 0xD349,
   0xF44D: 0xD44D,
@@ -78,6 +83,8 @@ def marked(cp):
     and len(cp.safetyConfigs) == 1
     and cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.toyota
     and cp.safetyConfigs[0].safetyParam in PARENT_WORDS
+    and (cp.safetyConfigs[0].safetyParam != AVALON_ADVERT_PEDAL_WORD or
+         cp.carFingerprint == CAR.TOYOTA_AVALON and cp.openpilotLongitudinalControl)
     and (cp.safetyConfigs[0].safetyParam not in (0xE449, 0xE649) or
          cp.carFingerprint == CAR.TOYOTA_PRIUS_RETROFIT and cp.flags & ToyotaFlags.HYBRID)
   )
@@ -114,8 +121,12 @@ def parent_modules():
   return (dsu_bypass, prius_longitudinal, advert_filter, rav4h_filter, radar_filter)
 
 
-@cached_config
 def configured(cp):
+  return bool(cp is not None and cp.flags & int(ToyotaFlags.GAS_INTERCEPTOR) and _configured(cp))
+
+
+@cached_config
+def _configured(cp):
   return marked(cp) and not cp.secOcRequired and any(module.configured(parent_cp(cp)) for module in parent_modules())
 
 
@@ -171,6 +182,8 @@ def without_pedal(fingerprint):
 def composite_word(cp, *, legacy_prius=False):
   if legacy_prius:
     return 0xE449 if cp.openpilotLongitudinalControl else 0xE649
+  if cp.carFingerprint == CAR.TOYOTA_AVALON and cp.safetyConfigs[0].safetyParam == 0x9449:
+    return AVALON_ADVERT_PEDAL_WORD
   return cp.safetyConfigs[0].safetyParam | 0x2000
 
 

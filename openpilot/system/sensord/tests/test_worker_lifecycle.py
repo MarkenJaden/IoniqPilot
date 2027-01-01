@@ -10,6 +10,7 @@ from openpilot.cereal import log
 
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.sensord import sensord
+from openpilot.system.manager.process import PythonProcess
 from openpilot.system.manager.process_config import managed_processes
 
 
@@ -54,6 +55,7 @@ class TestSensorWorkerLifecycle(OpenpilotTestCase):
 
   def test_sensor_manager_recovery_is_enabled_without_changing_onroad_gate(self):
     process = managed_processes['sensord']
+    assert isinstance(process, PythonProcess)
     self.assertTrue(process.restart_on_exit)
     self.assertFalse(process.sigkill)
 
@@ -108,7 +110,7 @@ class TestSensorWorkerLifecycle(OpenpilotTestCase):
              patch.object(sensord.time, 'monotonic', return_value=cycle + 10.):
           poller.return_value.poll.return_value = [(20, sensord.select.POLLIN)]
           sensord.interrupt_loop(sensors, event, published)
-        acquire.assert_called_once_with('sensord', 0, 84)
+        acquire.assert_called_once_with('sensord', 84)
         self.assertEqual(published, {'accelerometer': cycle + 10., 'gyroscope': cycle + 10.})
         self.assertEqual(len(reads), 2)
         self.assertEqual(publisher.return_value.send.call_count, 2)

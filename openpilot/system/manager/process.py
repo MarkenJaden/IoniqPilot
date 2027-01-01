@@ -122,7 +122,10 @@ class ManagerProcess(ABC):
       return
 
     cloudlog.info(f"sending signal {sig} to {self.name}")
-    os.kill(self.proc.pid, sig)
+    if os.getpgid(self.proc.pid) == self.proc.pid:
+      os.killpg(self.proc.pid, sig)
+    else:
+      os.kill(self.proc.pid, sig)
 
   def get_process_state_msg(self):
     state = log.ManagerState.ProcessState.new_message()
@@ -223,7 +226,7 @@ class DaemonProcess(ManagerProcess):
     self.params = None
 
   @staticmethod
-  def should_run(started, params, CP):
+  def should_run(started: bool, params: Params, CP: car.CarParams, /) -> bool:
     return True
 
   def start(self) -> None:

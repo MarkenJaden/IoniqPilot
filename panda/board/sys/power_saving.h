@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_SYS_POWER_SAVING_H
+#define BOARD_SYS_POWER_SAVING_H
 
 #include "board/sys/sys.h"
 
@@ -8,6 +9,11 @@
 // Low power state "stop mode" is only entered from SAFETY_SILENT when no safety function is active and exited via reset which is a safe state.
 
 bool power_save_enabled = false;
+#ifdef PANDA_HKG_REMOTE_START
+static const bool standby_can1 = true;
+#else
+static bool standby_can1 = false;
+#endif
 #if defined(ALLOW_DEBUG) && defined(STM32H7)
 volatile bool stop_mode_requested = false;
 #endif
@@ -17,10 +23,8 @@ void enable_can_transceivers(bool enabled) {
   uint8_t main_bus = (harness.status == HARNESS_STATUS_FLIPPED) ? 3U : 1U;
   for(uint8_t i=1U; i<=4U; i++){
     bool transceiver_enabled = (i == main_bus) || enabled;
-    #ifdef PANDA_HKG_REMOTE_START
-    uint8_t hkg_bus = (harness.status == HARNESS_STATUS_FLIPPED) ? 4U : 2U;
-    transceiver_enabled = transceiver_enabled || (i == hkg_bus);
-    #endif
+    uint8_t can1_bus = (harness.status == HARNESS_STATUS_FLIPPED) ? 4U : 2U;
+    transceiver_enabled = transceiver_enabled || (standby_can1 && (i == can1_bus));
     current_board->enable_can_transceiver(i, transceiver_enabled);
   }
 }
@@ -38,9 +42,11 @@ void set_power_save_state(bool enable) {
     } else {
       llcan_irq_disable(cans[2]);
     }
-    #ifndef PANDA_HKG_REMOTE_START
-    llcan_irq_disable(cans[1]);
-    #endif
+    if (standby_can1) {
+      llcan_irq_enable(cans[1]);
+    } else {
+      llcan_irq_disable(cans[1]);
+    }
   } else {
     if (harness.status == HARNESS_STATUS_FLIPPED) {
       llcan_irq_enable(cans[0]);
@@ -85,6 +91,8 @@ static void enter_stop_mode(void) {
   ADC1->CR |= ADC_CR_DEEPPWD;
   ADC2->CR &= ~(ADC_CR_ADEN);
   ADC2->CR |= ADC_CR_DEEPPWD;
+
+  sound_stop_dac();
 
   // disable DTS
   register_clear_bits(&(DTS->CFGR1), DTS_CFGR1_TS1_START);
@@ -168,3 +176,5 @@ static void enter_stop_mode(void) {
   NVIC_SystemReset();
 }
 #endif
+
+#endif  // BOARD_SYS_POWER_SAVING_H

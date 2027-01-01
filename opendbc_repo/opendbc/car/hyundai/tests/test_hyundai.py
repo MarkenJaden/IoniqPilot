@@ -5,7 +5,7 @@ from opendbc.car import Bus, structs
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car
-from opendbc.car.hyundai.carstate import CarState
+from opendbc.car.hyundai.carstate import CarState, ISG_RESTART_GRACE_FRAMES
 from opendbc.car.hyundai.carcontroller import CarController
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai import hyundaican
@@ -364,6 +364,63 @@ class TestHyundaiFingerprint(unittest.TestCase):
     self.assertEqual(len(old_msg[1]), 4)
     self.assertEqual(len(hyundaican.create_lfahda_mfc(packer, True)[1]), 8)
 
+  @staticmethod
+  def _isg_steer_fault(candidate, fingerprint=None):
+    fingerprint = fingerprint or gen_empty_fingerprint()
+    CP = CarInterface.get_params(candidate, fingerprint, [], False, False, False)
+    CS = CarState(CP)
+    parsers = CS.get_can_parsers(CP)
+    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    frame = 0
+
+    def update(isg_state, unavail=1, fault=0, speed=0.):
+      nonlocal frame
+      frame += 1
+      msgs = [
+        packer.make_can_msg("MDPS12", 0, {"CF_Mdps_ToiUnavail": unavail, "CF_Mdps_ToiFlt": fault}),
+        packer.make_can_msg("LVR12", 0, {"CF_Lvr_IsgState": isg_state or 0}),
+        packer.make_can_msg("WHL_SPD11", 0, {f"WHL_SPD_{w}": speed for w in ("FL", "FR", "RL", "RR")}),
+      ]
+      if isg_state is None:
+        msgs.pop(1)
+      parsers[Bus.pt].update((frame * 10_000_000, msgs))
+      return CS.update(parsers).steerFaultTemporary
+
+    update(isg_state=0, unavail=0)  # registers the lazily parsed messages
+    return update
+
+  def test_isg_engine_stop_is_not_a_steer_fault(self):
+    update = self._isg_steer_fault(CAR.KIA_STINGER_2022)
+    self.assertTrue(update(isg_state=0))
+    self.assertFalse(update(isg_state=1))
+    self.assertTrue(update(isg_state=1, fault=1))
+    self.assertTrue(update(isg_state=1, speed=20.))
+
+  def test_isg_engine_restart_grace(self):
+    update = self._isg_steer_fault(CAR.KIA_STINGER_2022)
+    self.assertFalse(update(isg_state=1))
+    self.assertFalse(update(isg_state=2))
+    for _ in range(ISG_RESTART_GRACE_FRAMES):
+      update(isg_state=0)
+    self.assertTrue(update(isg_state=0))
+
+  def test_isg_requires_fresh_stop_and_continuous_unavailability(self):
+    update = self._isg_steer_fault(CAR.KIA_STINGER_2022)
+    self.assertFalse(update(1))
+    for _ in range(5):
+      update(None)
+    self.assertTrue(update(None))
+    self.assertFalse(update(1))
+    self.assertFalse(update(0, unavail=0))
+    self.assertTrue(update(0))
+    self.assertTrue(self._isg_steer_fault(CAR.KIA_STINGER)(1))
+
+  def test_isg_steer_fault_kept_for_steer_at_standstill(self):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x2AA] = 8
+    update = self._isg_steer_fault(CAR.HYUNDAI_PALISADE_2023, fingerprint)
+    self.assertTrue(update(isg_state=1))
+
   def test_feature_detection(self):
     # LKA steering
     for lka_steering in (True, False):
@@ -387,7 +444,20 @@ class TestHyundaiFingerprint(unittest.TestCase):
     fingerprint = gen_empty_fingerprint()
     for car_model in CAR:
       CP = CarInterface.get_params(car_model, fingerprint, [], False, False, False)
+      if CP.safetyConfigs[-1].safetyModel == CarParams.SafetyModel.noOutput:
+        assert CP.dashcamOnly
+        continue
       assert bool(CP.flags & HyundaiFlags.ALT_LIMITS) == bool(CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.ALT_LIMITS)
+
+  def test_i30_2026_remains_dashcam_only(self):
+    for alpha in (False, True):
+      for release in (False, True):
+        with self.subTest(alpha=alpha, release=release):
+          cp = CarInterface.get_params(CAR.HYUNDAI_I30_2026, gen_empty_fingerprint(), [], alpha, release, False)
+          assert cp.dashcamOnly and not cp.openpilotLongitudinalControl
+          assert len(cp.safetyConfigs) == 1 and cp.safetyConfigs[0].safetyModel == CarParams.SafetyModel.noOutput
+          assert cp.lateralTuning.pid.kf == 0
+          assert list(cp.lateralTuning.pid.kpV) == list(cp.lateralTuning.pid.kiV) == [0.0]
 
   def test_can_features(self):
     for car_model in CAR:
@@ -430,7 +500,8 @@ class TestHyundaiFingerprint(unittest.TestCase):
           if b"-" not in code:
             continue
           part = code.split(b"-")[1]
-          assert not part.startswith(b'CW'), "Car has bad part number"
+          verified_shared_camera = car_model == CAR.HYUNDAI_TUCSON_4TH_GEN and code in (b'NX4-CW010', b'NX4-CW000')
+          assert verified_shared_camera or not part.startswith(b'CW'), "Car has bad part number"
 
   def test_correct_ecu_response_database(self):
     """

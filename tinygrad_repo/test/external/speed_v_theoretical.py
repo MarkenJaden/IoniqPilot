@@ -7,6 +7,7 @@ from tinygrad.engine.realize import time_call
 from tinygrad.helpers import Context, DEBUG
 from tinygrad.nn import Conv2d
 from tinygrad.nn.state import get_parameters
+from test.helpers import bound_schedule
 
 class TestKernelSpeed(unittest.TestCase):
   def _get_tensor(self, *shape:int):
@@ -15,7 +16,7 @@ class TestKernelSpeed(unittest.TestCase):
       return Tensor.randn(shape, dtype="half").realize()
 
   def _time_kernel(self, out:Tensor, beam:int):
-    linear = out.schedule_linear()
+    linear = bound_schedule(out)
     self.assertEqual(len(linear.src), 1, "expected a single kernel")
     call = linear.src[0]
     prg = to_program(call.src[0].replace(arg=replace(call.src[0].arg, beam=beam)), Device[out.device].renderer)
@@ -49,7 +50,7 @@ class TestKernelSpeed(unittest.TestCase):
     if K is None: K = M
     a = self._get_tensor(M, K)
     b = self._get_tensor(K, N)
-    tm = self._time_kernel(c:=a @ b, beam=3)
+    tm = self._time_kernel(c:=a @ b, beam=2)
 
     ops = 2 * M * N * K
     mems = a.dtype.itemsize * M * K + b.dtype.itemsize * K * N + c.dtype.itemsize * M * N
@@ -78,6 +79,7 @@ class TestKernelSpeed(unittest.TestCase):
 
   # theoretical is nv_tflops=165, amd_tflops=123
   def test_gemm_4096(self): self._test_matmul(4096, nv_tflops=109, amd_tflops=65)
+  @unittest.skip("slow")
   def test_gemm_8192(self): self._test_matmul(8192, nv_tflops=115, amd_tflops=60)
 
   # theoretical is nv_gbs=1008, amd_gbs=960

@@ -1,10 +1,12 @@
 """Dom pedal protocol for qualified TSS2 camera and radar longitudinal owners."""
 import numpy as np
 from opendbc.can import CANParser
+from opendbc.car.toyota.pedal_composite import AVALON_ADVERT_PEDAL_WORD
 from opendbc.car.toyota.toyotacan import toyota_checksum
 from opendbc.car import structs, CanData
-from opendbc.car.toyota.values import CAR, ToyotaFlags, MIN_ACC_SPEED, PEDAL_TRANSITION
+from opendbc.car.toyota.values import ARS510_RADAR_CAR, CAR, ToyotaFlags, MIN_ACC_SPEED, PEDAL_TRANSITION
 
+COROLLA_SDSU_PEDAL_WORDS = (0xB158, 0xB558)
 LONG_WORD = 0x2049
 STOCK_WORD = 0x2249
 CAMERA_PEDAL_CARS = frozenset((
@@ -64,6 +66,8 @@ def hardware_supported(candidate, fingerprint, car_fw):
 
 
 def configured(cp):
+  if cp is None or not cp.flags & int(ToyotaFlags.GAS_INTERCEPTOR):
+    return False
   from opendbc.car.toyota.pedal_composite import hold_base_cp
   cp = hold_base_cp(cp)
   from opendbc.car.toyota import pedal_composite
@@ -84,10 +88,8 @@ def configured(cp):
   if angle:
     required |= ToyotaFlags.ANGLE_CONTROL
     allowed |= ToyotaFlags.ANGLE_CONTROL
-  if cp.carFingerprint in (CAR.TOYOTA_RAV4_TSS2_2022, CAR.TOYOTA_RAV4_TSS2_2023):
-    allowed |= ToyotaFlags.ARS510_RADAR | ToyotaFlags.ARS510_FUSED
-  if cp.flags & ToyotaFlags.ARS510_FUSED and not cp.flags & ToyotaFlags.ARS510_RADAR:
-    return False
+  if cp.carFingerprint in ARS510_RADAR_CAR:
+    allowed |= ToyotaFlags.ARS510_RADAR
   expected_steer = structs.CarParams.SteerControlType.angle if angle else structs.CarParams.SteerControlType.torque
   if cp.steerControlType != expected_steer:
     return False
@@ -125,14 +127,26 @@ def command(packer, value, counter):
   return CanData(address, bytes(data), bus)
 
 
+def supports_standstill_resume(cp):
+  profiles = {CAR.TOYOTA_RAV4: (0xB549,), CAR.TOYOTA_AVALON: (AVALON_ADVERT_PEDAL_WORD,), CAR.TOYOTA_COROLLA: COROLLA_SDSU_PEDAL_WORDS}
+  return (cp is not None and cp.brand == 'toyota' and cp.openpilotLongitudinalControl and
+          len(cp.safetyConfigs) == 1 and cp.safetyConfigs[0].safetyParam in profiles.get(cp.carFingerprint, ()) and configured(cp))
+
+
 def amount(cp, cc, cs, accel):
   if not (configured(cp) and cp.openpilotLongitudinalControl and cc.longActive and
           cs.out.canValid and not cs.out.canTimeout and cs.pedal_ready and
           not cs.out.gasPressed and not cs.out.brakePressed):
     return 0.
   if cs.out.standstill:
+    # ACC updates at 33 Hz. A cached positive ACC command cannot authorize
+    # another 50 Hz pedal frame after the Corolla departure request ends.
+    if cp.carFingerprint == CAR.TOYOTA_COROLLA and cp.safetyConfigs[0].safetyParam in COROLLA_SDSU_PEDAL_WORDS:
+      if not (cc.enabled and cs.out.cruiseState.enabled and not cc.cruiseControl.cancel and
+              cc.actuators.longControlState == structs.CarControl.Actuators.LongControlState.pid and cc.actuators.accel > 0.):
+        return 0.
     return .12 if accel > 0 else 0.
-  if cp.carFingerprint == CAR.TOYOTA_RAV4:
+  if cp.carFingerprint == CAR.TOYOTA_RAV4 or cp.safetyConfigs[0].safetyParam == AVALON_ADVERT_PEDAL_WORD:
     scale = float(np.interp(cs.out.vEgo, [0., 5., MIN_ACC_SPEED, MIN_ACC_SPEED + PEDAL_TRANSITION], [.11, .23, .3, 0.]))
   elif cp.carFingerprint in (CAR.TOYOTA_COROLLA, CAR.TOYOTA_MATRIX_RETROFIT):
     scale = float(np.interp(cs.out.vEgo, [0., MIN_ACC_SPEED, MIN_ACC_SPEED + PEDAL_TRANSITION], [.3, .4, 0.]))

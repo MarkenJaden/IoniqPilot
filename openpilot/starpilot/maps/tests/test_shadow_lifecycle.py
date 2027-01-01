@@ -52,6 +52,12 @@ class TestShadowLifecycle(unittest.TestCase):
     self.anchor = self.base / 'storage'
     self.root = shadow.map_offline_root(self.anchor)
     self.root.mkdir(parents=True)
+    # Keep this machine's own navigation settings out of enabled()
+    forwarded = shadow.phone_guidance_forwarded
+    patcher = mock.patch.object(shadow, 'phone_guidance_forwarded',
+                                lambda path=None: forwarded(path or self.base / 'navigation' / 'settings.json'))
+    patcher.start()
+    self.addCleanup(patcher.stop)
     self.receipt = {'version': 1, 'sourceKind': 'local-pbf', 'sourceVerified': False,
                     'tileSchema': 'offline.capnp:0xda3a0d9284ca402f',
                     'attribution': '© OpenStreetMap contributors; https://www.openstreetmap.org/copyright (ODbL)',
@@ -204,6 +210,22 @@ class TestShadowLifecycle(unittest.TestCase):
     path.symlink_to(target)
     self.assertFalse(shadow.enabled(True, params, cp))
 
+  def test_phone_guidance_forwarding_starts_mapd_without_maps_speed_limits(self):
+    params = FakeParams(self.base / 'MapdShadowEnabled')
+    (self.base / 'SLCPriority2').write_bytes(b'Dashboard')
+    settings = self.base / 'navigation' / 'settings.json'
+    self.assertFalse(shadow.enabled(True, params, FakeCar()))
+    settings.parent.mkdir()
+    for stamp, (document, expected) in enumerate((({'phoneNavigation': True}, True), ({'phoneNavigation': False}, False),
+                                                  ({'phoneNavigation': 1}, False), ([True], False)), start=1):
+      settings.write_text(json.dumps(document))
+      os.utime(settings, ns=(stamp, stamp))
+      self.assertEqual(shadow.enabled(True, params, FakeCar()), expected)
+    settings.write_text(json.dumps({'phoneNavigation': True}))
+    self.assertFalse(shadow.enabled(False, params, FakeCar()))
+    settings.write_text('{')
+    self.assertFalse(shadow.enabled(True, params, FakeCar()))
+
   def test_actual_disposable_params_registry_defaults_off(self):
     with mock.patch.dict(os.environ, {'PARAMS_ROOT': str(self.base / 'params')}):
       params = Params()
@@ -216,7 +238,7 @@ class TestShadowLifecycle(unittest.TestCase):
   def test_registered_manager_uses_fixed_shadow_child(self):
     from openpilot.system.manager.process_config import managed_processes
     process = managed_processes['mapd_shadow']
-    self.assertIsInstance(process, shadow.MapdShadowProcess)
+    assert isinstance(process, shadow.MapdShadowProcess)
     self.assertEqual(process.cmdline, [str(shadow.PROVIDER_BINARY), '--shadow', '--offline-root', str(shadow.OFFLINE_ROOT)])
 
   def test_child_alone_runs_below_normal_priority_with_bounded_go_processors(self):
@@ -282,7 +304,9 @@ class TestShadowLifecycle(unittest.TestCase):
     def fake_build(args, **kwargs):
       command.extend(args)
       result = Path(args[args.index('-o') + 1])
-      result.write_bytes(fake_static_elf() + b'fixture-revision' + self.contents['upstreamRevision'].encode() + b'fixture-digest')
+      revision = self.contents['upstreamRevision']
+      assert isinstance(revision, str)
+      result.write_bytes(fake_static_elf() + b'fixture-revision' + revision.encode() + b'fixture-digest')
     with mock.patch.object(package_shadow.shutil, 'which', return_value='/pinned/go'), \
          mock.patch.object(package_shadow.subprocess, 'check_output', side_effect=fake_output), \
          mock.patch.object(package_shadow.subprocess, 'run', side_effect=fake_build), \

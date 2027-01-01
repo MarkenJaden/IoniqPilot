@@ -28,6 +28,7 @@ uniform vec2 uCropSize;
 uniform int uFlipX;
 uniform vec3 uGain;
 uniform float uSaturation;
+uniform float uHighlight;
 out vec4 fragColor;
 
 const float BUBBLE_REFRACTION = 0.016;
@@ -72,7 +73,7 @@ void main() {
 
   vec2 highlightOffset = p - vec2(-0.28, -0.34);
   float highlight = 1.0 - smoothstep(0.0, 0.22, dot(highlightOffset, highlightOffset));
-  rgb += vec3(1.0) * highlight * z * BUBBLE_HIGHLIGHT;
+  rgb += vec3(1.0) * highlight * z * BUBBLE_HIGHLIGHT * uHighlight;
 
   // Let the rim blend into the camera image and the UI underneath it.
   float rim = smoothstep(0.60, 0.99, radius);
@@ -81,6 +82,9 @@ void main() {
   fragColor = vec4(rgb, surfaceAlpha);
 }
 """
+
+# Keep the selected compact outer silhouette as the border grows inward.
+COMPACT_CORNER_FRACTION = 36.53333333333333 / 240
 
 PIP_CURVED_FRAGMENT_SHADER = PIP_SHADER_VERSION + """
 in vec2 fragTexCoord;
@@ -94,7 +98,7 @@ uniform float uSaturation;
 uniform vec2 uRectSize;
 out vec4 fragColor;
 
-const float CORNER_RADIUS_FRACTION = 0.22;
+const float CORNER_RADIUS_FRACTION = """ + str(COMPACT_CORNER_FRACTION) + """;
 const float CURVE_AMOUNT = 0.07;
 const float EDGE_DARKEN = 0.14;
 const float RIM_BLEND = 0.06;

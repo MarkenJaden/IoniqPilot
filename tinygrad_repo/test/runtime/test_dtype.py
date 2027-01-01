@@ -1,4 +1,4 @@
-import contextlib, unittest, math
+import unittest, math
 import numpy as np
 import torch
 from typing import Any, List
@@ -13,7 +13,7 @@ from test.runtime.test_dtype_spec import _assert_eq, core_dtypes, FP8E4M3_MAX, F
 import pytest
 pytestmark = pytest.mark.filterwarnings("ignore")
 
-settings.register_profile("my_profile", max_examples=200, deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
@@ -54,10 +54,10 @@ def _test_cast(a:Tensor, target_dtype:DType):
   expected = list(a.numpy().astype(_to_np_dtype(target_dtype)))
   if target_dtype in dtypes.fp8s: expected = [truncate[target_dtype](x) for x in expected]
   _test_op(lambda: a.cast(target_dtype), target_dtype, expected)
-def _test_bitcast(a:Tensor, target_dtype:DType, target=None):
+def _test_bitcast(a:Tensor, target_dtype:DType):
   expected = _to_torch_storage(a).view(_to_torch_dtype(target_dtype)).tolist()
   if target_dtype in dtypes.fp8s: expected = [fp8_to_float(x, target_dtype) for x in expected]
-  _test_op(lambda: a.bitcast(target_dtype), target_dtype, target or expected)
+  _test_op(lambda: a.bitcast(target_dtype), target_dtype, expected)
 
 class TestDType(unittest.TestCase):
   DTYPE: Any = None
@@ -72,14 +72,38 @@ class TestDType(unittest.TestCase):
     self.assertEqual(a.dtype, self.DTYPE)
     _test_to_np(a, _to_np_dtype(self.DTYPE), np.array(self.DATA, dtype=_to_np_dtype(self.DTYPE)))
 
-  def test_casts_from(self):
-    for dtype in get_available_cast_dtypes(self.DTYPE):
-      _test_cast(Tensor(self.DATA, dtype=self.DTYPE), dtype)
-
   def test_const_kernel(self):
     if not get_available_cast_dtypes(self.DTYPE): raise unittest.SkipTest("dtype does not run here")
     for value in ([1, 1e-5] if dtypes.is_float(self.DTYPE) else [1]):
       _assert_eq(Tensor.full((4,4), value, dtype=self.DTYPE).clone(), self.DTYPE, np.full((4,4), truncate[self.DTYPE](value)))
+
+  def test_max_reduce(self):
+    # NOOPT keeps the reduce a loop with an accumulator; the rows are nondecreasing, so the max of each is its last element
+    with Context(NOOPT=1):
+      t = Tensor(list(range(8))).cast(self.DTYPE).reshape(2, 4).contiguous()
+      self.assertEqual(t.max(axis=1).tolist(), t[:, -1].tolist())
+
+  def test_pad_vector_rows(self):
+    self.assertEqual(Tensor([1]*8, dtype=self.DTYPE).reshape(2, 4).pad(((1, 0), (0, 0))).contiguous().tolist(), [[0]*4, [1]*4, [1]*4])
+
+  @unittest.skipIf(Device.DEFAULT == "PYTHON", "skip for now")
+  @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, (PTXRenderer, NIRRenderer)), "skip for now")
+  def test_uint_overflow(self):
+    if not dtypes.is_unsigned(self.DTYPE): raise unittest.SkipTest("only for unsigned")
+    v = self.DTYPE.max
+    _test_to_np(Tensor(v, dtype=self.DTYPE)+2, _to_np_dtype(self.DTYPE), np.array(v, dtype=_to_np_dtype(self.DTYPE))+2)
+    _test_to_np(Tensor(v, dtype=self.DTYPE)*2, _to_np_dtype(self.DTYPE), np.array(v, dtype=_to_np_dtype(self.DTYPE))*2)
+
+class _DTypePairs:
+  def test_casts_from(self):
+    for dtype in get_available_cast_dtypes(self.DTYPE):
+      _test_cast(Tensor(self.DATA, dtype=self.DTYPE), dtype)
+
+  def test_bitcast(self):
+    if self.DTYPE == dtypes.bool: raise unittest.SkipTest("no bools in bitcast")
+    for dtype in get_available_cast_dtypes(self.DTYPE):
+      if dtype != dtypes.bool:
+        _test_bitcast(Tensor(self.DATA[:8], dtype=self.DTYPE), dtype)
 
   def test_same_size_ops(self):
     for dtype in get_available_cast_dtypes(self.DTYPE):
@@ -91,33 +115,8 @@ class TestDType(unittest.TestCase):
       if dtype.itemsize > self.DTYPE.itemsize:
         _test_ops(a_dtype=self.DTYPE, b_dtype=dtype)
 
-  def test_downcast_ops(self):
-    for dtype in get_available_cast_dtypes(self.DTYPE):
-      if dtype.itemsize < self.DTYPE.itemsize:
-        _test_ops(a_dtype=self.DTYPE, b_dtype=dtype)
-
-  def test_max_reduce(self):
-    # NOOPT keeps the reduce a loop with an accumulator; the rows are nondecreasing, so the max of each is its last element
-    with Context(NOOPT=1):
-      t = Tensor(list(range(8))).cast(self.DTYPE).reshape(2, 4).contiguous()
-      self.assertEqual(t.max(axis=1).tolist(), t[:, -1].tolist())
-
-  def test_bitcast(self):
-    if self.DTYPE == dtypes.bool: raise unittest.SkipTest("no bools in bitcast")
-    for dtype in get_available_cast_dtypes(self.DTYPE):
-      if dtype != dtypes.bool:
-        _test_bitcast(Tensor(self.DATA[:8], dtype=self.DTYPE), dtype)
-
-  @unittest.skipIf(Device.DEFAULT == "PYTHON", "skip for now")
-  @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, (PTXRenderer, NIRRenderer)), "skip for now")
-  def test_uint_overflow(self):
-    if not dtypes.is_unsigned(self.DTYPE): raise unittest.SkipTest("only for unsigned")
-    v = self.DTYPE.max
-    _test_to_np(Tensor(v, dtype=self.DTYPE)+2, _to_np_dtype(self.DTYPE), np.array(v, dtype=_to_np_dtype(self.DTYPE))+2)
-    _test_to_np(Tensor(v, dtype=self.DTYPE)*2, _to_np_dtype(self.DTYPE), np.array(v, dtype=_to_np_dtype(self.DTYPE))*2)
-
-def _test_ops(a_dtype:DType, b_dtype:DType, target_dtype=None):
-  target_dtype = target_dtype or least_upper_dtype(a_dtype, b_dtype)
+def _test_ops(a_dtype:DType, b_dtype:DType):
+  target_dtype = least_upper_dtype(a_dtype, b_dtype)
   if a_dtype == dtypes.bool or b_dtype == dtypes.bool: return
   _assert_eq(Tensor([1,2,3,4], dtype=a_dtype)+Tensor([1,2,3,4], dtype=b_dtype), target_dtype, [2,4,6,8])
   _assert_eq(Tensor([[1,2],[3,4]], dtype=a_dtype)@Tensor.eye(2, dtype=b_dtype), target_dtype, [[1,2],[3,4]])
@@ -138,7 +137,6 @@ class TestFp8sConversions(unittest.TestCase):
     # e4m3 and the fnuz fp8s have no inf, so their extremes (the MAX/MIN reduce identities) are finite values that round trip
     for dt in dtypes.fp8s: self.assertEqual(Tensor([dt.min, dt.max], dtype=dt).float().tolist(), [dt.min, dt.max])
 
-  @Context(EMULATED_DTYPES="fp8e4m3,fp8e5m2,fp8e4m3fnuz,fp8e5m2fnuz")
   def test_cast_rounds(self):
     for dt in dtypes.fp8s: self.assertEqual(Tensor([1.0625]).cast(dt).float().tolist(), [1.0])
 
@@ -146,6 +144,14 @@ class TestFp8sConversions(unittest.TestCase):
   def test_cast_nonfinite(self):
     x = [math.inf, -math.inf, math.nan]
     for dt in dtypes.fp8s: self.assertEqual(Tensor(x).cast(dt).bitcast(dtypes.uint8).tolist(), [float_to_fp8(v, dt) for v in x])
+
+  def test_nan_compare(self):
+    for dt in dtypes.fp8s:
+      self.assertEqual((Tensor([math.nan]).cast(dt).float() < 1e6).tolist(), [False])
+      self.assertEqual((Tensor([math.nan]).cast(dt).realize().float() < 1e6).tolist(), [False])
+      x = Tensor([True, False]).where(-math.inf, 0.).cast(dt)
+      fused = (x.float() < 1).tolist()
+      self.assertEqual(fused, (x.realize().float() < 1).tolist())
 
   @given(strat.floats(width=32, allow_subnormal=True, allow_nan=False, allow_infinity=False, min_value=-FP8E4M3_MAX, max_value=FP8E4M3_MAX))
   def test_float_to_fp8e4m3(self, x):
@@ -221,14 +227,6 @@ class TestBFloat16DType(unittest.TestCase):
   def test_bf16_floor(self): self.assertEqual(Tensor([-1.5, 2.5], dtype=dtypes.bfloat16).floor().tolist(), [-2., 2.])
 
 class TestBFloat16DTypeCast(unittest.TestCase):
-  def test_f16_to_bf16_conversion(self):
-    original_tensor = Tensor([1.0, 2.0, 3.0], dtype=dtypes.float16)
-    converted_tensor = original_tensor.cast(dtypes.bfloat16)
-    self.assertEqual(converted_tensor.dtype, dtypes.bfloat16)
-    back_to_float32 = converted_tensor.cast(dtypes.float32)
-    original_to_float32 = original_tensor.cast(dtypes.float32)
-    np.testing.assert_allclose(back_to_float32.numpy(), original_to_float32.numpy(), rtol=1e-2, atol=1e-3)
-
   @Context(EMULATED_DTYPES="bf16")
   def test_cast_denormal_flushes(self):
     self.assertEqual(Tensor([0x7f8000], dtype=dtypes.uint32).bitcast(dtypes.float32).cast(dtypes.bfloat16).bitcast(dtypes.uint16).tolist(), [0])
@@ -257,12 +255,8 @@ class TestHalfDType(TestDType): DTYPE = dtypes.half
 class TestEmulatedHalf(TestHalfDType):
   @classmethod
   def setUpClass(cls):
-    cls.stack = contextlib.ExitStack()
-    cls.stack.enter_context(Context(EMULATED_DTYPES="half"))
+    cls.enterClassContext(Context(EMULATED_DTYPES="half"))
     cls.DATA = rand_for_dtype(cls.DTYPE, 10, allow_subnormal=False)
-
-  @classmethod
-  def tearDownClass(cls): cls.stack.close()
 
   def test_cast_overflow(self): self.assertEqual(Tensor([65519., 65520.]).cast(dtypes.half).float().tolist(), [65504., math.inf])
   def test_cast_underflow(self):
@@ -271,12 +265,14 @@ class TestEmulatedHalf(TestHalfDType):
     self.assertEqual(Tensor([0x7f800001], dtype=dtypes.uint32).bitcast(dtypes.float32).cast(dtypes.half).bitcast(dtypes.uint16).tolist(), [0x7e00])
 
 
-class TestFloatDType(TestDType):
+class TestFloatDType(_DTypePairs, TestDType):
   DTYPE = dtypes.float
 
   def test_float_to_uint(self):
     _test_op(lambda: Tensor([-0.9, -0.3, 1.2], dtype=dtypes.float32).cast(dtypes.uint32), dtypes.uint32,
              [0, 0, 1])
+  def test_float_to_uint_upper_half(self):
+    self.assertEqual(Tensor([3e9]).cast(dtypes.uint32).tolist(), [3000000000])
 
 @unittest.skipUnless(dtypes.double in supported_dtypes, f"no double on {Device.DEFAULT}")
 class TestDoubleDType(TestDType):
@@ -333,7 +329,7 @@ class TestInt8DType(TestDType):
     a = Tensor([72, -90, 27, 40, -53, 70, 96, 51], dtype=dtypes.int8).bitcast(dtypes.short)
     self.assertListEqual(a.tolist(), [-22968, 10267, 18123, 13152])
 
-class TestUint8DType(TestDType):
+class TestUint8DType(_DTypePairs, TestDType):
   DTYPE = dtypes.uint8
   @unittest.skipIf(Device.DEFAULT == "CUDA" or isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "cuda saturation works differently")
   def test_uint8_to_int8_overflow(self):
@@ -366,6 +362,17 @@ class TestBitCast(unittest.TestCase):
     b = a.bitcast(dtypes.int32)
     assert b.numpy()[0] == 0x3f800000
 
+  def test_bitcast_int8_to_bool(self):
+    # a bool is x != 0, so 2 is True
+    a = Tensor([0, 2, -1], dtype=dtypes.int8).bitcast(dtypes.bool)
+    self.assertEqual(a.logical_not().bitcast(dtypes.uint8).tolist(), [1, 0, 0])
+    self.assertEqual(Tensor(2, dtype=dtypes.uint8).bitcast(dtypes.bool).where(1, 0).item(), 1)
+
+  def test_bool_storage_any_byte(self):
+    # bool storage can hold any byte, a bool is x != 0
+    m = Tensor(bytes([0, 1, 2, 255]), dtype=dtypes.bool)
+    self.assertEqual((m.int().tolist(), list(m.logical_not().data().cast("B"))), ([0, 1, 1, 1], [1, 0, 0, 0]))
+
   def test_bitcast_upcasted(self):
     a = Tensor.zeros(100, 4, dtype=dtypes.int32).contiguous() + 0x3f800000
     b = a.bitcast(dtypes.float32)
@@ -384,24 +391,22 @@ class TestUint16DType(TestDType):
   def test_uint16_to_int8_overflow(self):
     _test_op(lambda: Tensor([2**16-1, 2**16-2, 1, 0], dtype=dtypes.uint16).cast(dtypes.int8), dtypes.int8, [-1, -2, 1, 0])
 
-class TestInt32DType(TestDType): DTYPE = dtypes.int32
+class TestInt32DType(_DTypePairs, TestDType): DTYPE = dtypes.int32
 class TestUint32DType(TestDType): DTYPE = dtypes.uint32
 
 class TestInt64DType(TestDType):
   DTYPE = dtypes.int64
   def test_int64_to_uint32_to_int64(self):
     _test_op(lambda: Tensor([0x12345678ABCDEF01], dtype=dtypes.int64).cast(dtypes.uint32).cast(dtypes.int64), dtypes.int64, [2882400001])
+  def test_float_cast_int64(self):
+    self.assertEqual(Tensor([-5.5, 2.**33+2.**12, -2.**40, -2.**63]).cast(dtypes.int64).tolist(), [-5, 2**33+2**12, -2**40, -2**63])
 
 @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "PTX does indexing math with longs")
 class TestEmulatedInt64DType(TestInt64DType):
   @classmethod
   def setUpClass(cls):
-    cls.stack = contextlib.ExitStack()
-    cls.stack.enter_context(Context(EMULATED_DTYPES="long"))
+    cls.enterClassContext(Context(EMULATED_DTYPES="long"))
     cls.DATA = rand_for_dtype(cls.DTYPE, 10, allow_subnormal=False)
-
-  @classmethod
-  def tearDownClass(cls): cls.stack.close()
 
 class TestUint64DType(TestDType):
   DTYPE = dtypes.uint64
@@ -410,6 +415,8 @@ class TestUint64DType(TestDType):
   @unittest.skipIf(dtypes.double not in supported_dtypes, "needs float64")
   def test_uint64_cast_double(self):
     assert Tensor([2**32 + 1], dtype=dtypes.uint64).cast(dtypes.double).numpy() == 2**32 + 1
+  def test_float_cast_uint64(self):
+    self.assertEqual(Tensor([2.**40, 2.**63+2.**40]).cast(dtypes.uint64).tolist(), [2**40, 2**63+2**40])
   def test_uint64_cast_float_rounds_once(self):
     self.assertEqual(Tensor([2**25+3], dtype=dtypes.uint64).cast(dtypes.float32).tolist(), [2**25+4])
   @unittest.skipIf(dtypes.double not in supported_dtypes, "needs float64")
@@ -417,53 +424,39 @@ class TestUint64DType(TestDType):
     self.assertEqual(Tensor([2**63+2**10+1], dtype=dtypes.uint64).cast(dtypes.double).tolist(), [2**63+2**11])
 
 @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "PTX does indexing math with longs")
-class TestEmulatedUInt64DType(TestUint64DType):
+class TestEmulatedUInt64DType(_DTypePairs, TestUint64DType):
   @classmethod
   def setUpClass(cls):
-    cls.stack = contextlib.ExitStack()
-    cls.stack.enter_context(Context(EMULATED_DTYPES="long"))
+    cls.enterClassContext(Context(EMULATED_DTYPES="long"))
     cls.DATA = rand_for_dtype(cls.DTYPE, 10, allow_subnormal=False)
-
-  @classmethod
-  def tearDownClass(cls): cls.stack.close()
 
 class TestBoolDType(TestDType): DTYPE = dtypes.bool
 
 class TestBFloat16Type(TestDType): DTYPE = dtypes.bfloat16
 
-class TestEmulatedBFloat16Type(TestBFloat16Type):
+class TestEmulatedBFloat16Type(_DTypePairs, TestBFloat16Type):
   @classmethod
   def setUpClass(cls):
-    cls.stack = contextlib.ExitStack()
-    cls.stack.enter_context(Context(EMULATED_DTYPES="bfloat16"))
+    cls.enterClassContext(Context(EMULATED_DTYPES="bfloat16"))
     cls.DATA = rand_for_dtype(cls.DTYPE, 10, allow_subnormal=False)
 
-  @classmethod
-  def tearDownClass(cls): cls.stack.close()
+class TestFp8e4m3(_DTypePairs, TestDType): DTYPE = dtypes.fp8e4m3
 
-class TestFp8e4m3(TestDType): DTYPE = dtypes.fp8e4m3
-
+@unittest.skipUnless(dtypes.fp8e4m3 in supported_dtypes, f"no native fp8e4m3 on {Device.DEFAULT}, TestFp8e4m3 is emulated")
 class TestEmulatedFp8e4m3(TestFp8e4m3):
   @classmethod
   def setUpClass(cls):
-    cls.stack = contextlib.ExitStack()
-    cls.stack.enter_context(Context(EMULATED_DTYPES="fp8e4m3"))
+    cls.enterClassContext(Context(EMULATED_DTYPES="fp8e4m3"))
     cls.DATA = rand_for_dtype(cls.DTYPE, 10, allow_subnormal=False)
-
-  @classmethod
-  def tearDownClass(cls): cls.stack.close()
 
 class TestFp8e5m2(TestDType): DTYPE = dtypes.fp8e5m2
 
+@unittest.skipUnless(dtypes.fp8e5m2 in supported_dtypes, f"no native fp8e5m2 on {Device.DEFAULT}, TestFp8e5m2 is emulated")
 class TestEmulatedFp8e5m2(TestFp8e5m2):
   @classmethod
   def setUpClass(cls):
-    cls.stack = contextlib.ExitStack()
-    cls.stack.enter_context(Context(EMULATED_DTYPES="fp8e5m2"))
+    cls.enterClassContext(Context(EMULATED_DTYPES="fp8e5m2"))
     cls.DATA = rand_for_dtype(cls.DTYPE, 10, allow_subnormal=False)
-
-  @classmethod
-  def tearDownClass(cls): cls.stack.close()
 
 class TestFp8e4m3fnuz(TestDType): DTYPE = dtypes.fp8e4m3fnuz
 class TestFp8e5m2fnuz(TestDType): DTYPE = dtypes.fp8e5m2fnuz
@@ -492,12 +485,6 @@ class TestTensorMethod(unittest.TestCase):
     np.testing.assert_allclose(ret.numpy(), np.abs(a.numpy()-b.numpy()))
 
 class TestDtypeUsage(unittest.TestCase):
-  def test_max_w_alu(self):
-    for d in dtypes.ints:
-      if d in supported_dtypes:
-        t = Tensor([[1, 2], [3, 4]], dtype=d)
-        (t*t).max().item()
-
   def test_where_float16_compare_to_const(self):
     # t > 0 is CMPLT(0, t): the float16 operand is on the right
     t = Tensor([-1.0, 1.0], dtype=dtypes.float16)

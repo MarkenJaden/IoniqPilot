@@ -38,16 +38,17 @@ def merge_ranges(u:UOp) -> UOp|None:
     if not any(v in ret.backward_slice for v in sub.values()): return ret
   return None
 
-def mark_gated(ctx, idx, store=None):
-  if len(idx.src) > 1 and idx.src[1].op is Ops.WHERE:
-    x, cond = idx.src[1].get_idx(), idx.src[1].get_valid()
+def mark_gated(ctx, u:UOp):
+  # a STORE is the only effect with an index of its own
+  if u.op is Ops.STORE and (idx:=u.src[0]).op is Ops.INDEX and len(idx.src) > 1 and idx.src[1].op is Ops.WHERE:
+    cond = idx.src[1].get_valid()
     # get all ranges r with guards "r < c" for some const c
     guards = {r:c for v in cond.split_uop(Ops.AND) if v.op is Ops.CMPLT and (r:=v.src[0]).op is Ops.RANGE and (c:=v.src[1]).op is Ops.CONST}
-  else: x, guards = idx, {}
+  else: guards = {}
   # ensure that we choose max(c_i) for all i where r < c_i
   ctx |= {r:c.minimum(r.src[0]) for r,c in guards.items() if (r not in ctx or ctx[r].vmax < c.val)}
-  # but if a range is ever ungated, we cannot shrink it, and a STORE runs every iteration of a range its index doesn't gate
-  ctx |= {r:r.src[0] for r in (x if store is None else store).ranges if r not in guards}
+  # but an effect runs every iteration of a range its index doesn't gate
+  ctx |= {r:r.src[0] for r in u.ranges if r not in guards}
 
 def do_substitute(ctx:dict, x: UOp, sub_fxn:Callable[[UOp, UOp], UOp]) -> UOp|None:
   # Only the kernel root: rewriting a nested SINK would leave its enclosing END's binders unchanged.
@@ -57,10 +58,10 @@ def do_substitute(ctx:dict, x: UOp, sub_fxn:Callable[[UOp, UOp], UOp]) -> UOp|No
 
 pm_simplify_ranges = PatternMatcher([
   (UPat(Ops.SINK, name="u"), merge_ranges),
-  (UPat(Ops.INDEX, name="idx"), mark_gated),
-  (UPat(Ops.STORE, src=(UPat(Ops.INDEX, name="idx"), UPat()), name="store"), mark_gated),
-  # reduce ranges can't be shrunk
-  (UPat(Ops.REDUCE, name="red"), lambda ctx, red: ctx.update({r:r.src[0] for r in red.src[1:]})),
+  # only an effect makes an iteration observable, a read is gated by what consumes it
+  (UPat(GroupOp.Effect, name="u"), mark_gated),
+  # reduce and stage ranges can't be shrunk
+  (UPat((Ops.REDUCE, Ops.STAGE), name="x"), lambda ctx, x: ctx.update({r:r.src[0] for e in x.ended_ranges for r in e.ranges})),
   (UPat(Ops.SINK, name="x"), lambda ctx, x: do_substitute(ctx, x, lambda r,c: r.replace(src=(c,)))),
 ])
 
@@ -83,7 +84,7 @@ def reduce_unparented(red:UOp) -> UOp|None:
   assert all(x.op is Ops.RANGE for x in red.src[1:]), "some reduce srcs aren't ranges"
   reduce_parented, reduce_unparented = partition(red.src[1:], lambda x: x in red.src[0].ranges)
   if len(reduce_unparented) == 0: return None
-  ret = red.replace(src=(red.src[0],)+tuple(reduce_parented)) if len(reduce_parented) else red.src[0]
+  ret = red.replace(src=(red.src[0],)+tuple(reduce_parented)) if len(reduce_parented) or red.arg[1] else red.src[0]
   # the op applied n times, MAX and bool ADD/MUL (OR/AND) are idempotent. an empty range is the identity
   n, op = UOp.uprod(*[r.src[0] for r in reduce_unparented]), red.arg[0]
   if op is not Ops.MAX and red.dtype is not dtypes.bool: ret = ret*n if op is Ops.ADD else ret**n
@@ -133,15 +134,18 @@ pm_reduce_load_collapse = pm_reduce_collapse + PatternMatcher([
 def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp|None:
   for r in red.src[1:]:
     included = u.toposort(gate=lambda x: r in x.ranges)
-    if any(x.op in {Ops.STORE, Ops.REDUCE} for x in included): return None
+    if any(x.op in GroupOp.Effect|{Ops.REDUCE, Ops.AFTER} for x in included): return None
     replaces: dict[UOp, UOp] = {}
     for u in included:
       for s in u.src:
         if s in included or s in replaces or s.op in GroupOp.Defines|{Ops.CONST}: continue
         replaces[s] = UOp.variable(f'in{len(replaces)}', s.vmin, s.vmax, s.dtype)
     collapse_fxn = u.substitute(replaces).reduce(r, arg=Ops.ADD)
-    sink = graph_rewrite(collapse_fxn, pm, name="reduce_collapse")
+    sink = graph_rewrite(collapse_fxn, pm_flatten_range+pm, name="reduce_collapse")
     if not no_range(sink): return None
+    # an input that depends on an effect can't fold away
+    folded = [k for k,v in replaces.items() if v is not sink and v not in sink.backward_slice]
+    if any(k.op_in_backward_slice_with_self(*GroupOp.Effect) for k in folded): return None
     u = sink.substitute({v:k for k,v in replaces.items()})
   return u
 

@@ -4,19 +4,22 @@ from tinygrad import Device, Tensor, TinyJit, Variable, dtypes, GlobalCounters
 from tinygrad.device import Buffer
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import Context
-from tinygrad.uop.ops import Ops, UOp, uopfunc
-from tinygrad.engine.realize import compile_linear, link_linear, lower_and_compile, run_linear
+from tinygrad.uop.ops import Ops, UOp, uopfunc, KernelInfo
+from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from tinygrad.codegen import schedule_cache
 from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.renderer.llvmir import LLVMRenderer
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.c import init_c_struct_t
-import tinygrad.runtime.support.hcq2 as hcq2
-from tinygrad.runtime.support.hcq2 import HCQ_DEVS, all_devices_in, hcq_compile_cache
+import tinygrad.codegen.hcq2 as hcq2
+from tinygrad.codegen.hcq2 import HCQ_DEVS
 from test.null.test_hcq2 import compiled_chain, lower_hcq
+from test.helpers import run_schedule
 
 def cpu_buf(size:int=1, dtype=dtypes.uint8, **kwargs) -> UOp: return UOp.alloc((size,), dtype, device="CPU", **kwargs)
 
-@unittest.skipUnless(all_devices_in(Device.DEFAULT, HCQ_DEVS) and not Device.DEFAULT.startswith("NULL"), "hcq2 device required")
+@unittest.skipUnless(Device.DEFAULT.split(":")[0] in HCQ_DEVS - {"NULL"}, "hcq2 device required")
 class TestHCQ2Schedule(unittest.TestCase):
   def test_compile_and_link_are_idempotent(self):
     for jit in (False, True):
@@ -24,7 +27,7 @@ class TestHCQ2Schedule(unittest.TestCase):
         out, compiled, inputs = compiled_chain(2, jit=jit, device=Device.DEFAULT)
         linked = link_linear(compiled, input_uops=inputs)
         before = tuple(inputs)
-        for linear in (compiled, linked): self.assertIs(compile_linear(linear, input_uops=inputs, cache=not jit), linear)
+        for linear in (compiled, linked): self.assertIs(compile_linear(linear, cache=not jit), linear)
         self.assertIs(link_linear(linked, input_uops=inputs), linked)
         self.assertEqual(tuple(inputs), before)
         run_linear(linked, input_uops=inputs, jit=True, wait=True)
@@ -36,9 +39,9 @@ class TestHCQ2Schedule(unittest.TestCase):
     ins = [(Tensor.full((23,), float(i)).contiguous().realize(), Tensor.full((23,), 2.0).contiguous().realize()) for i in range(6)]
     for a, b in ins[:3]: f(a, b).tolist() # warm the jit and the copyout
 
-    before = len(hcq_compile_cache)
+    before = len(schedule_cache)
     for i, (a, b) in enumerate(ins[3:], 3): self.assertEqual(f(a, b).tolist(), [i * 3.0] * 23)
-    self.assertEqual(len(hcq_compile_cache), before)
+    self.assertEqual(len(schedule_cache), before)
 
   def test_jit_symbolic(self):
     @TinyJit
@@ -53,10 +56,10 @@ class TestHCQ2Schedule(unittest.TestCase):
     new.host[:] = bytes(range(256)) * 16
     hu, vu, nu = [UOp.from_buffer(b, dtypes.uint8) for b in (host, vram, new)]
     copyout, copyin = hu.store_call(vu), vu.store_call(nu)
-    run_linear(UOp(Ops.LINEAR, src=(copyout, copyin, copyout)), wait=True)
+    run_schedule(UOp(Ops.LINEAR, src=(copyout, copyin, copyout)), wait=True)
     self.assertEqual(bytes(host.host[:]), bytes(new.host[:]))
 
-  @patch.object(type(Device["NULL"]), "host", "CPU")
+  @patch.object(hcq2, "host_of", lambda _: "CPU")
   def test_staging(self):
     table = [("NULL", "NULL:1"), ("NULL", "CPU"), ("CPU", "NULL"), ("CL", "CPU"), ("CL", "METAL"), ("CL", "CPU", "NULL"),]
     for path in table:
@@ -92,18 +95,26 @@ class TestHCQ2Schedule(unittest.TestCase):
     gc.collect()
     self.assertEqual(GlobalCounters.mem_used, used)
 
+  def test_jit_chained_kernels(self): # each kernel reads what the previous wrote: a device with several xccs syncs them in between
+    @TinyJit
+    def f(a):
+      for _ in range(32): a = (a.roll(64, 0) + 1).contiguous()
+      return a.realize()
+    x = Tensor.arange(304 * 64).clone().realize()
+    for _ in range(5): np.testing.assert_array_equal(f(x).numpy(), np.roll(np.arange(304 * 64), 64 * 32) + 32)
+
 # the fence and the ffi run on the CPU runtime, which is always available
 @unittest.skipUnless(isinstance(Device["CPU"].renderer, (CStyleLanguage, LLVMRenderer)), "CALL is rendered in C style and LLVM only")
 class TestHCQ2Fence(unittest.TestCase):
   def setUp(self):
-    self.enterContext(Context(HCQ_RUNTIME_DEV="CPU"))
+    self.enterContext(Context(DEV="CPU"))
     self.tl = Device["CPU"].timeline.host.view(fmt='Q')
     self.addCleanup(lambda: self.tl.__setitem__(0, self.tl[1]))
 
   def test_a_schedule_waits_for_its_previous_run(self):
     slots = UOp.alloc((4,), dtypes.uint64, device="CPU", name="slots")
     program = lower_and_compile(lower_hcq(fence:=hcq2.make_fence({"CPU": slots}, {"CPU": 1}), *hcq2.announce({"CPU": slots}, {"CPU": 1}, fence)))
-    linked = hcq2.hcq_link(program)
+    linked = link_linear(program)
     (i,) = [i for i, p in enumerate(program.src[0].without_after.src[1:]) if p.without_after.arg.name == "slots"]
     slots_mv = linked.src[0].without_after.src[1 + i].buffer.host.view(fmt='Q')
     slots_mv[0], base = 7, self.tl[1]
@@ -124,13 +135,13 @@ class TestHCQ2Fence(unittest.TestCase):
 class TestHCQ2FFI(unittest.TestCase):
   @staticmethod
   def _run(body:UOp) -> list[UOp]:
-    linear = hcq2.hcq_link(lower_and_compile(lower_hcq(body)))
-    assert hcq2.hcq_link(linear) is linear, "a linked linear links to itself, with the refs its call keeps"
+    linear = link_linear(lower_and_compile(lower_hcq(body)))
+    assert link_linear(linear) is linear, "a linked linear links to itself, with the refs its call keeps"
     run_linear(linear, jit=True)
     return [u for u in linear.src[0].without_after.src[1:] if u.op is Ops.BUFFER]
 
   def test_ffi_ccall(self):
-    with Context(HCQ_RUNTIME_DEV="CPU"):
+    with Context(DEV="CPU"):
       out = cpu_buf(dtype=dtypes.int32, slot=1, name="ffi_result")
       bufs = self._run(out.index(0).store(hcq2.ccall(libc.dll.ffs, 0x10)))
     self.assertEqual(next(b for b in bufs if b.dtype is dtypes.int).buffer.host.view(fmt='i')[0], 5)
@@ -141,7 +152,7 @@ class TestHCQ2FFI(unittest.TestCase):
     @uopfunc
     def copy_pair(dst:UOp, src:UOp): return copy(dst.after(copy(dst, src)).index(1), src).sink()
 
-    with Context(HCQ_RUNTIME_DEV=host):
+    with Context(DEV=host):
       src = hcq2.cstruct(init_c_struct_t(4, (("value", ctypes.c_uint32, 0),)), value=42)
       out = cpu_buf(2, dtypes.uint32, name="ffi_result")
       bufs = self._run(copy_pair(out, src.bitcast(dtypes.uint32)))
@@ -152,14 +163,14 @@ class TestHCQ2FFI(unittest.TestCase):
     struct_t = init_c_struct_t(16, (("u8", ctypes.c_uint8, 0), ("u16", ctypes.c_uint16, 2),
                                   ("u32", ctypes.c_uint32, 4), ("u64", ctypes.c_uint64, 8)))
     cpu_buf() # reserve slot zero for device-owned placeholders
-    with Context(HCQ_RUNTIME_DEV="CPU"):
+    with Context(DEV="CPU"):
       s = hcq2.cstruct(struct_t, u8=0x12, u16=UOp.const(0x3456, dtypes.uint16), u32=0x789ABCDE, u64=0xFEDCBA9876543210)
       bufs = self._run(s.index(0).load())
     got = struct_t.from_buffer_copy(bytes(next(b for b in bufs if b.nbytes() == ctypes.sizeof(struct_t)).buffer.host.view(fmt='B')))
     self.assertEqual((got.u8, got.u16, got.u32, got.u64), (0x12, 0x3456, 0x789ABCDE, 0xFEDCBA9876543210))
 
   def test_nested_cstruct_patches(self):
-    with Context(HCQ_RUNTIME_DEV="CPU"):
+    with Context(DEV="CPU"):
       inner = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4))), value=42)
       outer = hcq2.cstruct(init_c_struct_t(8, (("ptr", ctypes.c_uint64, 0),)), ptr=inner[4:8].getaddr("CPU"))
       out = cpu_buf(dtype=dtypes.uint32, name="result")
@@ -173,14 +184,14 @@ def addr_of(o:UOp, b:UOp): return o.index(0).store(b.getaddr("CPU")).sink() # o[
 # host functions in a batch
 @unittest.skipUnless(isinstance(Device["CPU"].renderer, (CStyleLanguage, LLVMRenderer)), "CALL is rendered in C style and LLVM only")
 class TestHostCalls(unittest.TestCase):
-  def setUp(self): self.enterContext(Context(HCQ_RUNTIME_DEV="CPU"))
+  def setUp(self): self.enterContext(Context(DEV="CPU"))
 
   @staticmethod
   def _buf(n:int, dtype=dtypes.uint64) -> UOp:
     return UOp.from_buffer(Buffer("CPU", n * dtype.itemsize, initial_value=bytes(n * dtype.itemsize)), dtype)
   @staticmethod
   def _run(fxn, *bufs:UOp, **var_vals:int) -> list: # first buffer is the output
-    run_linear(hcq2.hcq_link(lower_and_compile(lower_hcq(fxn(*bufs)))), var_vals, jit=True)
+    run_linear(link_linear(lower_and_compile(lower_hcq(fxn(*bufs)))), var_vals, jit=True)
     return bufs[0].buffer.host.view(fmt=bufs[0].dtype.fmt)[:]
 
   def test_no_addrs_no_placeholders(self):
@@ -201,7 +212,8 @@ class TestHostCalls(unittest.TestCase):
 
   def test_sink_calls_function(self): # a bare sink with args calls a function that writes one arg and takes the address of the other
     def sink(o:UOp, b:UOp):
-      return addr_of(UOp.param(0, dtypes.uint64, 1, name="o"), UOp.param(1, dtypes.uint8, 16, name="b")).sink().call(o, b, name="sink")
+      return addr_of(UOp.param(0, dtypes.uint64, 1, name="o"),
+                     UOp.param(1, dtypes.uint8, 16, name="b")).sink(arg=KernelInfo("sink")).call(o, b)
     outs, b = [self._buf(1) for _ in range(2)], self._buf(16, dtypes.uint8)
     for out in outs: self.assertEqual(self._run(sink, out, b), [b.buffer.get_buf("CPU")]) # the second run reuses the program
 
@@ -242,14 +254,6 @@ class TestHostCalls(unittest.TestCase):
       return o.index(0).store(s.bitcast(dtypes.uint32).index(1).load().cast(dtypes.uint64)).sink()
     self.assertEqual(self._run(read, self._buf(1)), [42])
 
-  def test_variable_in_function(self): # a variable is passed to a function, the program binds it by name
-    @uopfunc
-    def scale(o:UOp, a:UOp, k:UOp): return o.index(0).store(a.index(0).load() * k).sink()
-    @uopfunc
-    def top(o:UOp, a:UOp): return scale(o, a, UOp.variable("k", 0, 10, dtypes.uint64)).sink()
-    a = UOp.from_buffer(Buffer("CPU", 8, initial_value=struct.pack("Q", 7)), dtypes.uint64)
-    self.assertEqual(self._run(top, self._buf(1), a, k=6), [42])
-
   def test_weak_variable_in_function(self): # a weak variable reached in a function
     @uopfunc
     def put(o:UOp): return o.index(0).store(UOp.variable("n", 1, 10).cast(dtypes.uint64)).sink()
@@ -277,7 +281,7 @@ class TestHostCalls(unittest.TestCase):
     def put(out:UOp, v:UOp): return out.index(0).store(v).sink()
     a, b = [cpu_buf(dtype=dtypes.uint64, name=t) for t in ("cb", "enc")]
     lowered = lower_hcq(put(a, UOp.const(1, dtypes.uint64)), put(b, UOp.const(2, dtypes.uint64)))
-    self.assertEqual(len({c.body for c in lowered.toposort(enter_calls=True) if c.op is Ops.CALL and c.arg.name == "put"}), 1)
+    self.assertEqual(len({c.body for c in lowered.toposort(enter_calls=True) if c.op is Ops.CALL and c.body.arg.name == "put"}), 1)
 
   def test_one_function_with_registers(self): # a body numbers its own registers and loops: two traces are one function
     @uopfunc

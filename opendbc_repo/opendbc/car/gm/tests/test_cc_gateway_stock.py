@@ -5,7 +5,8 @@ from opendbc.car import Bus, gen_empty_fingerprint
 from opendbc.car.gm.carstate import CarState
 from opendbc.car.gm.fingerprints import FINGERPRINTS, FW_VERSIONS
 from opendbc.car.gm.interface import CarInterface
-from opendbc.car.gm.values import CAR, CC_GATEWAY_STOCK_CAR, ORDINARY_CC_CAR, DBC, GMSafetyFlags, is_silverado_cc_stock_profile
+from opendbc.car.gm.startup_preferences import prepare_disable_longitudinal
+from opendbc.car.gm.values import CAR, CC_GATEWAY_STOCK_CAR, ORDINARY_CC_CAR, XT5_CC_WORD, DBC, GMSafetyFlags, is_silverado_cc_stock_profile
 from opendbc.car.fw_versions import match_fw_to_car
 from opendbc.car.structs import CarParams
 
@@ -39,7 +40,9 @@ def silverado_stock_params(*, alpha=False, release=False):
   packer = CANPacker(DBC[CAR.CHEVROLET_SILVERADO_CC][Bus.pt])
   fingerprint = gen_empty_fingerprint()
   fingerprint[0] = {address: len(data) for address, data, _ in pt_frames(packer)}
-  return CarInterface.get_params(CAR.CHEVROLET_SILVERADO_CC, fingerprint, [], alpha, release, False)
+  cp = CarInterface.get_params(CAR.CHEVROLET_SILVERADO_CC, fingerprint, [], alpha, release, False)
+  prepare_disable_longitudinal(cp, True)
+  return cp
 
 
 class TestCcGatewayStock(unittest.TestCase):
@@ -128,11 +131,11 @@ class TestCcGatewayStock(unittest.TestCase):
       self.assertFalse(CC_GATEWAY_STOCK_CAR & matches)
 
   def test_manual_identity_and_stock_ownership(self):
-    self.assertEqual(len(CC_GATEWAY_STOCK_CAR), 9)
+    self.assertEqual(len(CC_GATEWAY_STOCK_CAR), 10)
     for car in CC_GATEWAY_STOCK_CAR:
       self.assertEqual(car.config.car_docs[0].support_type.value, "Community")
       automatic = {CAR.CADILLAC_CT6_CC, CAR.CADILLAC_XT5_CC, CAR.CHEVROLET_EQUINOX_CC,
-                   CAR.CHEVROLET_MALIBU_CC, CAR.CHEVROLET_SUBURBAN_CC, CAR.CHEVROLET_TRAILBLAZER_CC}
+                   CAR.CHEVROLET_MALIBU_CC, CAR.CHEVROLET_SUBURBAN_CC, CAR.CHEVROLET_TAHOE_CC, CAR.CHEVROLET_TRAILBLAZER_CC}
       self.assertEqual(car in FINGERPRINTS, car in automatic)
       self.assertNotIn(car, FW_VERSIONS)
       for alpha, release in ((False, False), (True, False), (True, True)):
@@ -142,7 +145,8 @@ class TestCcGatewayStock(unittest.TestCase):
           self.assertEqual(cp.pcmCruise, car not in ORDINARY_CC_CAR)
           self.assertEqual(cp.openpilotLongitudinalControl, car in ORDINARY_CC_CAR)
           self.assertFalse(cp.alphaLongitudinalAvailable)
-          self.assertEqual(cp.safetyConfigs[0].safetyParam, 0xC160 if car in ORDINARY_CC_CAR else GMSafetyFlags.NO_ACC)
+          expected = XT5_CC_WORD if car == CAR.CADILLAC_XT5_CC else 0xC160 if car in ORDINARY_CC_CAR else GMSafetyFlags.NO_ACC
+          self.assertEqual(cp.safetyConfigs[0].safetyParam, expected)
           self.assertEqual(cp.dashcamOnly, car not in ORDINARY_CC_CAR)
 
   def test_real_pt_parser_state_and_required_messages(self):

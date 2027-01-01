@@ -19,12 +19,27 @@ class TestHondaBoschRadarlessThree(unittest.TestCase):
     self.safety = libsafety_py.libsafety
     self.debug = self.safety.set_safety_hooks(structs.CarParams.SafetyModel.allOutput, 0) == 0
 
+  def test_cluster_frames_admit_only_exact_debug_profiles(self):
+    for word in (10, 11, 8192 | 10, 8192 | 11):
+      with self.subTest(word=word):
+        self.safety.init_tests()
+        self.assertEqual(self.safety.set_safety_hooks(structs.CarParams.SafetyModel.hondaBosch, word), 0)
+        for address in (0x6CD5554, 0x6CD5557, 0xF31AA54):
+          checksum = (18 - sum(int(n, 16) for n in f"{address:x}")) & 15
+          payload = bytes(7) + bytes((checksum,))
+          frame = self.packet((address, payload, 0))
+          self.assertEqual(self.safety.safety_tx_hook(frame), self.debug and bool(word & 8192))
+          self.assertFalse(self.safety.safety_tx_hook(self.packet((address, payload, 1))))
+          self.assertFalse(self.safety.safety_tx_hook(self.packet((address, payload[:-1] + bytes((checksum ^ 1,)), 0))))
+        self.assertFalse(self.safety.get_controls_allowed())
+
   @staticmethod
   def packet(msg):
     return libsafety_py.make_CANPacket(msg[0], msg[2], msg[1])
 
   def sources(self, car, *, alpha=False, release=False, alt_brake=False, brake=False):
     fp = {0: {0x1BE: 3} if alt_brake else {}, 1: {}, 2: {}}
+    fp[0][0x1A3] = 8  # GEARBOX_AUTO sent below
     cp = CarInterface.get_params(car, fp, [], alpha, release, False)
     packer = CANPacker(DBC[car][Bus.pt])
     drive = next(raw for raw, gear in CANDefine(DBC[car][Bus.pt]).dv['GEARBOX_AUTO']['GEAR_SHIFTER'].items() if gear == 'D')

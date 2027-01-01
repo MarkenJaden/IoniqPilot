@@ -53,11 +53,14 @@ def context(tmp_path):
 
 def test_exact_catalog_and_missing_vs_saved_off(context):
   params, _ = context
-  assert sorted(ACTIONS.values()) == list(range(16))
+  assert sorted(ACTIONS.values()) == [*range(5), *range(6, 18)]
+  assert ACTIONS["Cruise Only"] == 17
   assert ACTIONS["Toggle Screen Off"] == SCREEN_OFF_ACTION
   assert len(KEYS) == 15
   assert capture(params)['DistanceButtonControl'] == 1
-  assert capture(params)['LongDistanceButtonControl'] == 5
+  assert capture(params)['LongDistanceButtonControl'] == 0
+  params.put('LongDistanceButtonControl', 5, block=True)
+  assert capture(params)['LongDistanceButtonControl'] == 0
   assert capture(params)['VeryLongDistanceButtonControl'] == 6
   params.put('DistanceButtonControl', 0, block=True)
   assert capture(params)['DistanceButtonControl'] == 0
@@ -79,6 +82,38 @@ def test_screen_off_is_directly_assignable_without_longitudinal_control(context)
   assert capture(params)[key] == SCREEN_OFF_ACTION
 
 
+def test_gm_gap_menu_opens_then_cycles_and_refreshes(context):
+  from opendbc.car.gm.values import CAR, GMFlags
+
+  params, _ = context
+  cp = car.CarParams(brand='gm', carFingerprint=CAR.CHEVROLET_TAHOE_CC, openpilotLongitudinalControl=True)
+  owner = WheelPublisher()
+  key = 'DistanceButtonControl'
+
+  def tap(ms, drive=DRIVE):
+    now = NOW + ms * 1_000_000
+    owner.observe(params, cp, state(), now_ns=now - 20_000_000, drive_id=drive)
+    owner.observe(params, cp, state(True), now_ns=now - 10_000_000, drive_id=drive)
+    commands = owner.observe(params, cp, state(False), now_ns=now, drive_id=drive)
+    assert owner.suppress_distance_release
+    return [cmd for cmd in commands if cmd[1]]
+
+  assert tap(0) == []
+  assert tap(3000) == [(key, 1)]
+  assert tap(6400) == [(key, 1)]
+  assert tap(9900) == []
+  assert tap(10000, NOW) == []
+  assert tap(10100, NOW) == [(key, 1)]
+  params.put(key, 8, block=True)
+  owner = WheelPublisher()
+  assert tap(10200, NOW) == [(key, 8)]
+  params.put(key, 1, block=True)
+  owner = WheelPublisher()
+  assert tap(10300, NOW) == []
+  cp.flags = int(GMFlags.NO_CAMERA)
+  assert tap(15000, NOW) == [(key, 1)]
+
+
 @pytest.mark.parametrize('key,code', [('DistanceButtonControl', code) for code in (1, 2, 5, 6, 7, 8, 11, 12, 13, 14, SCREEN_OFF_ACTION)])
 def test_real_distance_short_delivers_once_and_claims_serialized_release(context, key, code):
   params, cp = context
@@ -87,6 +122,10 @@ def test_real_distance_short_delivers_once_and_claims_serialized_release(context
   owner.observe(params, cp, state(), now_ns=NOW, drive_id=DRIVE)
   assert not any(action for _, action in owner.observe(params, cp, state(True), now_ns=NOW + 10_000_000, drive_id=DRIVE))
   commands = owner.observe(params, cp, state(False), now_ns=NOW + 20_000_000, drive_id=DRIVE)
+  if code == 5:
+    assert commands == ()
+    assert owner.suppress_distance_release
+    return
   assert commands == ((key, code),)
   assert owner.suppress_distance_release
   assert not any(action for _, action in owner.observe(params, cp, state(), now_ns=NOW + 30_000_000, drive_id=DRIVE))
@@ -94,6 +133,7 @@ def test_real_distance_short_delivers_once_and_claims_serialized_release(context
 
 def test_held_long_then_very_long_exactly_once_no_short_release(context):
   params, cp = context
+  params.put("LongDistanceButtonControl", 2, block=True)
   owner = WheelPublisher()
   owner.observe(params, cp, state(), now_ns=NOW, drive_id=DRIVE)
   observed = []
@@ -101,7 +141,7 @@ def test_held_long_then_very_long_exactly_once_no_short_release(context):
     commands = owner.observe(params, cp, state(True) if frame == 1 else state(),
                              now_ns=NOW + frame * 10_000_000, drive_id=DRIVE)
     observed.extend((frame, key, action) for key, action in commands if action)
-  assert observed == [(CRUISE_LONG_PRESS, 'LongDistanceButtonControl', 5),
+  assert observed == [(CRUISE_LONG_PRESS, 'LongDistanceButtonControl', 2),
                       (CRUISE_LONG_PRESS * 5, 'VeryLongDistanceButtonControl', 6)]
   assert not any(action for _, action in owner.observe(params, cp, state(False),
                 now_ns=NOW + (CRUISE_LONG_PRESS * 5 + 4) * 10_000_000, drive_id=DRIVE))

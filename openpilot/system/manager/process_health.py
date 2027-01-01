@@ -3,7 +3,7 @@
 # Projection, local phone access, and optional Ioniq helper telemetry are non-driving services.
 # Their lifecycles remain visible in managerState and their own status.
 # A dead Jetlink owner sends the drive back to the small model.
-ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'ioniqd', 'netwatchd'})
+ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'ioniqd', 'netwatchd', 'navmapd', 'zerogd'})
 
 
 def driving_process_failures(processes) -> set[str]:

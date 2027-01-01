@@ -47,7 +47,7 @@ def small_model(descriptor_shape=SHAPE, descriptor=True, live=True, copied="a CP
   small = NS(warp_copied=copied, camera_warp_descriptor=NS(output_shape=descriptor_shape, dtype=np.dtype(np.uint8)) if descriptor else None,
              warp_enqueue=enqueue, vision_input_names=("img", "big_img"), npy=npy,
              input_queues={"tfm": "tfm queue", "big_tfm": "big_tfm queue", "img_q": "history"},
-             warp_input_keys=("tfm", "big_tfm"), _blob_cache={}, frame_buf_size=32, warp_device="QCOM")
+             warp_input_keys=("tfm", "big_tfm"), _blob_cache={}, frame_buf_size=32, warp_device="QCOM", _mapped_camera_transforms=False)
   # the runner's own warp call, over this model's fakes
   small.warp_frames = MethodType(CatalogModelState.warp_frames, small)
   return small, calls, buffers
@@ -148,7 +148,7 @@ def test_the_move_comes_before_warmup_links_the_warp():
 @pytest.mark.parametrize("link_on,legacy,moved", [(False, False, False), (True, True, False), (True, False, True)])
 def test_the_adapter_moves_the_output_only_for_the_link_off_legacy9d(link_on, legacy, moved):
   from jetlink.openpilot.warp import make_coherent
-  with patch.object(jetlink_adapter, "link_on", return_value=link_on), \
+  with patch.object(jetlink_adapter, "link_set", return_value=link_on), \
        patch("openpilot.starpilot.models.runtime_bridge.runtime.selected_legacy", return_value=legacy):
     assert jetlink_adapter.coherent_warp() is (make_coherent if moved else None)
 
@@ -194,7 +194,7 @@ def test_coherent_allocation_requires_both_kernel_flags_before_replacing_output(
   from jetlink.openpilot.warp import COHERENT_WRITEBACK, make_coherent
   memory = NS(meta=[NS(flags=COHERENT_WRITEBACK if accepted else 0)])
   device = NS(_gpu_alloc=Mock(return_value=memory), _gpu_free=Mock())
-  buffer = Mock(device="QCOM", nbytes=384)
+  buffer = Mock(device="QCOM", nbytes=384, _base=None)
   with patch("tinygrad.device.Device", {"QCOM": device}):
     if accepted:
       make_coherent(buffer)

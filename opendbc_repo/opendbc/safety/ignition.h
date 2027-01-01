@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_IGNITION_H
+#define SAFETY_IGNITION_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -83,6 +84,22 @@ void ignition_can_hook(const CANPacket_t *msg) {
     #endif
   }
 
+  // Raven's XNOR harness puts GTW_status on chassis CAN 1, before car identification.
+  if (msg_matches(msg, 0x348U, 1U, 8U)) {
+    static int prev_counter_raven = -1;
+    const int counter = msg->data[6] & 0xFU;
+    uint32_t checksum = 0x48U + 0x03U;
+    for (int i = 0; i < 7; i++) {
+      checksum += msg->data[i];
+    }
+    const bool valid = (checksum & 0xFFU) == msg->data[7];
+    if (valid && (prev_counter_raven != -1) && (counter == ((prev_counter_raven + 1) % 16))) {
+      ignition_can = (msg->data[0] & 1U) != 0U;
+      ignition_can_cnt = 0U;
+    }
+    prev_counter_raven = valid ? counter : -1;
+  }
+
   // Tesla Model S pre-AP exception
   if (msg_matches(msg, 0x101U, 0U, 3U)) {
     // Validate Tesla checksum/counter to avoid false positives on overlapping frames.
@@ -118,3 +135,5 @@ void ignition_can_hook(const CANPacket_t *msg) {
     prev_counter_vw_meb = counter;
   }
 }
+
+#endif  // SAFETY_IGNITION_H

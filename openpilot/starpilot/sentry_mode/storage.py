@@ -130,6 +130,15 @@ class EventStore:
     finally:
       os.close(fd)
 
+  def signature(self) -> tuple[int, int, int] | None:
+    """Event directory identity and mtime, which change on every publish or removal; None when unavailable."""
+    try:
+      with self._directory() as directory:
+        info = os.fstat(directory)
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+    except (OSError, StorageUnavailable):
+      return None
+
   def record(self, kind: str, mono_time_ns: int, *, permitted: Callable[[], bool], images: dict | None = None, simulated: bool = False,
              details: dict | None = None) -> RecordReceipt:
     event_id = uuid.uuid4().hex
@@ -279,6 +288,7 @@ class EventStore:
               if not _valid(value, event_id):
                 raise ValueError("Invalid event metadata")
               if value.get('simulated') and time.time_ns() - value['wallTimeNs'] > 600_000_000_000:
+                remove_entry(directory, event_id, [16])
                 os.unlink(entry.name, dir_fd=directory)
                 continue
               result["events"].append(value)

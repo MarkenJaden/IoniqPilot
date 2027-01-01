@@ -1,17 +1,17 @@
 from openpilot.starpilot.ui.raylib import rl
 import time
+from collections.abc import Callable
 
-from openpilot.common.api import Api
 from openpilot.starpilot.connect.provider import active_provider
 from openpilot.common.qrcode import make_texture
 from openpilot.common.swaglog import cloudlog
-from openpilot.common.params import Params
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets.button import IconButton
+from openpilot.system.ui.widgets.label import gui_label
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 
@@ -22,7 +22,6 @@ class PairingDialog(Widget):
 
   def __init__(self):
     super().__init__()
-    self.params = Params()
     self.qr_texture: rl.Texture | None = None
     self.last_qr_generation = float('-inf')
     self._close_btn = IconButton(gui_app.texture("icons/close.png", 80, 80))
@@ -39,12 +38,11 @@ class PairingDialog(Widget):
       cloudlog.exception("Failed to get pairing token")
       token = ""
     return f"{provider.web}/?pair={token}"
-
   def _generate_qr_code(self) -> None:
     try:
       if self.qr_texture and self.qr_texture.id != 0:
         rl.unload_texture(self.qr_texture)
-      self.qr_texture = make_texture(self._get_pairing_url())
+      self.qr_texture = make_texture(ui_state.prime_state.get_pairing_url())
     except Exception:
       cloudlog.exception("QR code generation failed")
       self.qr_texture = None
@@ -145,6 +143,44 @@ class PairingDialog(Widget):
   def __del__(self):
     if self.qr_texture and self.qr_texture.id != 0:
       rl.unload_texture(self.qr_texture)
+
+
+class PairedConnectDialog(Widget):
+  """Big UI holder for the existing native account and subscription details."""
+
+  def __init__(self, confirmed_offroad: Callable[[], bool]):
+    super().__init__()
+    from openpilot.selfdrive.ui.mici.layouts.settings.device.prime import PairingInfoLayout
+
+    self._confirmed_offroad = confirmed_offroad
+    self._info = self._child(PairingInfoLayout())
+    self._close_btn = self._child(IconButton(gui_app.texture("icons/close.png", 80, 80)))
+    self._close_btn.set_click_callback(gui_app.pop_widget)
+    self._show_details = False
+
+  @property
+  def covers_screen(self) -> bool:
+    return True
+
+  def _update_state(self):
+    super()._update_state()
+    self._show_details = self._confirmed_offroad() and ui_state.prime_state.is_paired()
+    if not self._show_details and gui_app.get_active_widget() is self:
+      gui_app.pop_widget()
+
+  def _render(self, rect: rl.Rectangle):
+    rl.draw_rectangle_rec(rect, rl.BLACK)
+    if not self._show_details:
+      return
+    close = rl.Rectangle(rect.x + 50, rect.y + 50, 120, 120)
+    rl.draw_rectangle_rounded(close, .25, 12, rl.Color(201, 174, 255, 255))
+    self._close_btn.render(close)
+    title = tr("Comma Connect") if active_provider().name == "comma" else active_provider().label
+    gui_label(rl.Rectangle(rect.x + 205, rect.y + 60, rect.width - 270, 100), title, 64,
+              font_weight=FontWeight.BOLD)
+    card = rl.Rectangle(rect.x + 80, rect.y + 210, min(1520, rect.width - 160), 335)
+    rl.draw_rectangle_rounded(card, .12, 12, rl.Color(24, 19, 36, 255))
+    self._info.render(rl.Rectangle(card.x + 28, card.y + 48, card.width - 56, card.height - 96))
 
 
 if __name__ == "__main__":
